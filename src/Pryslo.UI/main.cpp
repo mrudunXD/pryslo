@@ -562,7 +562,7 @@ void HandleSaveConfigJson(const std::string& jsonMsg)
     }
 }
 
-void HandleWebMessage(const std::wstring& rawMsgW)
+void HandleWebMessage(const std::wstring& rawMsgW, const std::wstring& droppedPath = L"")
 {
     std::string msg = Pryslo::detail::WideToUtf8(rawMsgW);
     size_t pos = 0;
@@ -577,6 +577,21 @@ void HandleWebMessage(const std::wstring& rawMsgW)
 
     if (type == L"getState") {
         SendStateToUi();
+    } else if (type == L"dropApply") {
+        std::wstring target = Pryslo::detail::GetJsonString(msg, "target", L"both");
+        std::wstring mon = Pryslo::detail::GetJsonString(msg, "monitor", L"");
+        std::wstring path = droppedPath.empty() ? Pryslo::detail::GetJsonString(msg, "path", L"") : droppedPath;
+        if (path.empty()) {
+            SendToastToUi(L"Could not read dropped file path.");
+            return;
+        }
+        DWORD attrs = GetFileAttributesW(path.c_str());
+        bool isDir = (attrs != INVALID_FILE_ATTRIBUTES) && (attrs & FILE_ATTRIBUTE_DIRECTORY);
+        if (isDir || Pryslo::IsSupportedVideoExtension(path)) {
+            HandleApplyTarget(target, path, mon);
+        } else {
+            SendToastToUi(L"Drop a video (.mp4, .mkv, .webm) or folder.");
+        }
     } else if (type == L"browseFile" || type == L"browseFolder") {
         std::wstring target = Pryslo::detail::GetJsonString(msg, "target", L"both");
         std::wstring mon = Pryslo::detail::GetJsonString(msg, "monitor", L"");
@@ -803,9 +818,8 @@ void InitWebView(HWND hwnd)
                             }
                             ComPtr<ICoreWebView2Controller4> ctrl4;
                             if (SUCCEEDED(ctrl->QueryInterface(IID_PPV_ARGS(&ctrl4)))) {
-                                ctrl4->put_AllowExternalDrop(FALSE);
+                                ctrl4->put_AllowExternalDrop(TRUE);
                             }
-                            DragAcceptFiles(hwnd, TRUE);
 
                             ComPtr<ICoreWebView2Settings> settings;
                             if (SUCCEEDED(g_wv->get_Settings(&settings))) {
@@ -829,9 +843,32 @@ void InitWebView(HWND hwnd)
                             g_wv->add_WebMessageReceived(
                                 Callback<ICoreWebView2WebMessageReceivedEventHandler>(
                                     [](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                                        std::wstring droppedPath;
+                                        ComPtr<ICoreWebView2WebMessageReceivedEventArgs2> args2;
+                                        if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(&args2)))) {
+                                            ComPtr<ICoreWebView2ObjectCollectionView> coll;
+                                            if (SUCCEEDED(args2->get_AdditionalObjects(&coll)) && coll) {
+                                                UINT32 count = 0;
+                                                if (SUCCEEDED(coll->get_Count(&count)) && count > 0) {
+                                                    ComPtr<IUnknown> unk;
+                                                    if (SUCCEEDED(coll->GetValueAtIndex(0, &unk)) && unk) {
+                                                        PWSTR pRaw = nullptr;
+                                                        ComPtr<ICoreWebView2File> wvFile;
+                                                        ComPtr<ICoreWebView2FileSystemHandle> fsHandle;
+                                                        if (SUCCEEDED(unk.As(&wvFile)) && SUCCEEDED(wvFile->get_Path(&pRaw)) && pRaw) {
+                                                            droppedPath = pRaw;
+                                                            CoTaskMemFree(pRaw);
+                                                        } else if (SUCCEEDED(unk.As(&fsHandle)) && SUCCEEDED(fsHandle->get_Path(&pRaw)) && pRaw) {
+                                                            droppedPath = pRaw;
+                                                            CoTaskMemFree(pRaw);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                         PWSTR jsonW = nullptr;
                                         if (SUCCEEDED(args->get_WebMessageAsJson(&jsonW)) && jsonW) {
-                                            HandleWebMessage(jsonW);
+                                            HandleWebMessage(jsonW, droppedPath);
                                             CoTaskMemFree(jsonW);
                                         }
                                         return S_OK;
@@ -880,21 +917,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             if (!outMsg->empty()) SendToastToUi(*outMsg);
             delete outMsg;
         }
-        return 0;
-    }
-    case WM_DROPFILES: {
-        HDROP hDrop = reinterpret_cast<HDROP>(wParam);
-        wchar_t dropped[MAX_PATH]{};
-        if (DragQueryFileW(hDrop, 0, dropped, ARRAYSIZE(dropped)) > 0) {
-            DWORD attrs = GetFileAttributesW(dropped);
-            bool isDir = (attrs != INVALID_FILE_ATTRIBUTES) && (attrs & FILE_ATTRIBUTE_DIRECTORY);
-            if (isDir || Pryslo::IsSupportedVideoExtension(dropped)) {
-                HandleApplyTarget(L"both", dropped, L"");
-            } else {
-                SendToastToUi(L"Drop a video (.mp4, .mkv, .webm) or folder.");
-            }
-        }
-        DragFinish(hDrop);
         return 0;
     }
     case WM_GETMINMAXINFO: {
