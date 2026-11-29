@@ -1,0 +1,16 @@
+build/
+out/
+dist/
+.deps/
+src/generated/
+*.exe
+*.dll
+*.pdb
+*.obj
+*.lib
+*.exp
+*.ilk
+*.res
+.vs/
+*.user
+*.suo

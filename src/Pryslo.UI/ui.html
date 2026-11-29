@@ -1,0 +1,2341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Pryslo</title>
+<style>
+  :root {
+    --veil: rgba(18, 18, 20, 0.56);
+    --row: rgba(255, 255, 255, 0.048);
+    --row-hover: rgba(255, 255, 255, 0.078);
+    --row-border: rgba(255, 255, 255, 0.072);
+    --nav-active: rgba(255, 255, 255, 0.082);
+    --nav-hover: rgba(255, 255, 255, 0.055);
+    --field: rgba(255, 255, 255, 0.05);
+    --field-border: rgba(255, 255, 255, 0.09);
+    --sep: rgba(255, 255, 255, 0.08);
+    --fg: rgba(255, 255, 255, 0.94);
+    --fg-mid: rgba(255, 255, 255, 0.78);
+    --fg-dim: rgba(255, 255, 255, 0.56);
+    --accent: #0a84ff;
+    --accent-hover: #2994ff;
+    --ok: #30d158;
+    --warn: #ffd60a;
+    --bad: #ff453a;
+    --font: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+    --icon: "Segoe Fluent Icons", "Segoe MDL2 Assets";
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%;
+    background: transparent;
+    color: var(--fg);
+    font-family: var(--font);
+    font-size: 13px;
+    line-height: 1.4;
+    user-select: none;
+    overflow: hidden;
+  }
+
+  .shell {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    background: var(--veil);
+  }
+
+  /* Seamless Titlebar */
+  .titlebar {
+    height: 36px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-left: 14px;
+    transition: opacity 0.14s ease;
+  }
+  .titlebar.inactive { opacity: 0.55; }
+
+  .tb-drag {
+    flex: 1;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    cursor: default;
+  }
+  .tb-mark {
+    width: 15px;
+    height: 15px;
+    display: grid;
+    place-items: center;
+    color: var(--accent);
+  }
+  .tb-title {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--fg-mid);
+    letter-spacing: 0.1px;
+  }
+
+  .tb-btns {
+    display: flex;
+    height: 32px;
+    align-self: flex-start;
+  }
+  .cap-btn {
+    width: 46px;
+    height: 32px;
+    border: none;
+    background: transparent;
+    color: var(--fg-mid);
+    font-family: var(--icon);
+    font-size: 10px;
+    display: grid;
+    place-items: center;
+    cursor: default;
+    transition: background 0.1s ease, color 0.1s ease;
+  }
+  .cap-btn:hover { background: rgba(255, 255, 255, 0.08); color: #fff; }
+  .cap-btn.close:hover { background: #c42b1c; color: #fff; }
+
+  /* Workspace Grid */
+  .workspace {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 238px 1fr;
+  }
+
+  /* Left Navigation Rail */
+  .sidebar {
+    display: flex;
+    flex-direction: column;
+    padding: 8px 8px 14px 12px;
+    min-height: 0;
+  }
+
+  .search-wrap {
+    position: relative;
+    margin: 0 4px 14px 4px;
+  }
+  .search-input {
+    width: 100%;
+    height: 32px;
+    padding: 0 30px 0 11px;
+    border-radius: 6px;
+    border: 1px solid var(--field-border);
+    border-bottom: 1.5px solid rgba(255, 255, 255, 0.22);
+    background: var(--field);
+    color: var(--fg);
+    font-family: var(--font);
+    font-size: 12.5px;
+    outline: none;
+    transition: border-color 0.14s ease, background 0.14s ease;
+  }
+  .search-input::placeholder { color: var(--fg-dim); }
+  .search-input:focus {
+    background: rgba(255, 255, 255, 0.075);
+    border-bottom: 2px solid var(--accent);
+  }
+  .search-icon, .search-clear {
+    position: absolute;
+    right: 9px;
+    top: 50%;
+    transform: translateY(-50%);
+    font-family: var(--icon);
+    font-size: 12px;
+    color: var(--fg-dim);
+  }
+  .search-clear {
+    display: none;
+    background: none;
+    border: none;
+    cursor: pointer;
+    padding: 3px;
+  }
+  .search-clear:hover { color: var(--fg); }
+  .search-wrap.has-text .search-icon { display: none; }
+  .search-wrap.has-text .search-clear { display: block; }
+
+  .nav-list {
+    flex: 1;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding-right: 4px;
+  }
+  .nav-list::-webkit-scrollbar { width: 4px; }
+  .nav-list::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 2px; }
+
+  .nav-sep {
+    height: 1px;
+    background: var(--sep);
+    margin: 7px 10px;
+  }
+
+  .nav-item {
+    position: relative;
+    height: 34px;
+    padding: 0 10px 0 8px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--fg-mid);
+    font-family: var(--font);
+    font-size: 13px;
+    font-weight: 450;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    text-align: left;
+    flex-shrink: 0;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+  .nav-item:hover { background: var(--nav-hover); color: var(--fg); }
+  .nav-item.active {
+    background: var(--nav-active);
+    color: #fff;
+    font-weight: 500;
+  }
+  .nav-item.active::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 3px;
+    height: 16px;
+    border-radius: 2px;
+    background: var(--accent);
+  }
+  .nav-glyph {
+    width: 28px;
+    text-align: center;
+    font-family: var(--icon);
+    font-size: 15px;
+    color: var(--fg-mid);
+    flex-shrink: 0;
+  }
+  .nav-item.active .nav-glyph { color: #fff; }
+  .nav-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .nav-footer {
+    margin-top: 8px;
+    padding: 8px 10px 0;
+    border-top: 1px solid var(--sep);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 11.5px;
+    color: var(--fg-dim);
+  }
+  .stat-line {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .stat-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--warn);
+    flex-shrink: 0;
+  }
+  .stat-dot.ok { background: var(--ok); }
+  .stat-dot.bad { background: var(--bad); }
+
+  /* Right Content Area */
+  .page-wrap {
+    min-width: 0;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 8px 26px 30px 18px;
+  }
+  .page-wrap::-webkit-scrollbar { width: 6px; }
+  .page-wrap::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.16); border-radius: 3px; }
+  .page-wrap::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.28); }
+
+  .page-inner {
+    max-width: 1120px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .page-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin: 2px 0 14px 2px;
+    flex-wrap: wrap;
+  }
+  .page-title {
+    font-size: 24px;
+    font-weight: 600;
+    letter-spacing: -0.25px;
+    color: var(--fg);
+  }
+  .page-sub {
+    font-size: 12px;
+    color: var(--fg-dim);
+    margin-top: 2px;
+  }
+
+  /* Notice / Setup Banner */
+  .notice-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    border-radius: 6px;
+    background: rgba(10, 132, 255, 0.12);
+    border: 1px solid rgba(10, 132, 255, 0.28);
+    margin-bottom: 12px;
+  }
+  .notice-bar.warn {
+    background: rgba(255, 214, 10, 0.09);
+    border-color: rgba(255, 214, 10, 0.24);
+  }
+  .notice-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .notice-glyph {
+    font-family: var(--icon);
+    font-size: 16px;
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+  .notice-bar.warn .notice-glyph { color: var(--warn); }
+  .notice-title { font-size: 13px; font-weight: 500; color: var(--fg); }
+  .notice-desc { font-size: 11.5px; color: var(--fg-dim); }
+
+  /* Live Stage Cards (Wallpapers Home) */
+  .stage-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .stage-card {
+    background: var(--row);
+    border: 1px solid var(--row-border);
+    border-radius: 8px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    transition: border-color 0.14s ease;
+  }
+  .stage-card:hover { border-color: rgba(255, 255, 255, 0.14); }
+
+  .stage-thumb {
+    position: relative;
+    aspect-ratio: 16 / 9;
+    background: #0a0a0c;
+    overflow: hidden;
+  }
+  .stage-thumb video {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .stage-empty {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    color: var(--fg-dim);
+    background: radial-gradient(circle at 50% 40%, rgba(255,255,255,0.04), transparent 70%);
+  }
+  .stage-empty-icon { font-family: var(--icon); font-size: 24px; opacity: 0.6; }
+  .stage-empty-txt { font-size: 12px; }
+
+  .thumb-dim {
+    position: absolute;
+    inset: 0;
+    background: #000;
+    pointer-events: none;
+  }
+  .thumb-overlay-lock {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding-top: 16px;
+    pointer-events: none;
+    text-shadow: 0 2px 10px rgba(0,0,0,0.75);
+  }
+  .thumb-clock { font-size: 26px; font-weight: 600; line-height: 1; letter-spacing: -0.5px; }
+  .thumb-date { font-size: 10px; opacity: 0.88; margin-top: 4px; }
+  .thumb-overlay-desk {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    pointer-events: none;
+  }
+  .thumb-icons {
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .thumb-icon-sq {
+    width: 12px;
+    height: 12px;
+    border-radius: 2px;
+    background: rgba(255, 255, 255, 0.28);
+    border: 1px solid rgba(255, 255, 255, 0.2);
+  }
+  .thumb-taskbar {
+    width: 100%;
+    height: 14px;
+    background: rgba(16, 16, 18, 0.78);
+    border-top: 1px solid rgba(255, 255, 255, 0.14);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+  }
+  .thumb-tb-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 1px;
+    background: rgba(255, 255, 255, 0.55);
+  }
+
+  .stage-body {
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .stage-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .stage-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .stage-title { font-size: 14.5px; font-weight: 600; }
+  .pill {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.07);
+    color: var(--fg-dim);
+  }
+  .pill.ok { background: rgba(48, 209, 88, 0.15); color: var(--ok); }
+  .pill.accent { background: rgba(10, 132, 255, 0.16); color: #5ab0ff; }
+  .pill.warn { background: rgba(255, 214, 10, 0.15); color: var(--warn); }
+
+  .stage-source {
+    font-size: 12px;
+    color: var(--fg-dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .stage-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 2px;
+  }
+  .btn-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  /* Compact Customize Preview Banner */
+  .custom-banner {
+    background: var(--row);
+    border: 1px solid var(--row-border);
+    border-radius: 6px;
+    padding: 10px 12px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    margin-bottom: 10px;
+  }
+  .custom-thumb {
+    position: relative;
+    width: 144px;
+    aspect-ratio: 16 / 9;
+    border-radius: 4px;
+    overflow: hidden;
+    background: #09090b;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    flex-shrink: 0;
+  }
+  .custom-thumb video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .custom-thumb .thumb-clock { font-size: 16px; }
+  .custom-thumb .thumb-date { font-size: 7.5px; margin-top: 2px; }
+  .custom-thumb .thumb-overlay-lock { padding-top: 10px; }
+  .custom-thumb .thumb-taskbar { height: 8px; }
+
+  /* Section Titles */
+  .section-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin: 14px 4px 6px;
+  }
+  .section-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.9);
+  }
+  .link-btn {
+    background: none;
+    border: none;
+    color: #5ab0ff;
+    font-family: var(--font);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    padding: 2px 4px;
+  }
+  .link-btn:hover { text-decoration: underline; }
+
+  /* 2-col tight Fluent card grid */
+  .rows-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px;
+  }
+  .rows-grid.single { grid-template-columns: 1fr; }
+
+  .setting-row {
+    background: var(--row);
+    border: 1px solid var(--row-border);
+    border-radius: 6px;
+    padding: 10px 14px;
+    min-height: 58px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    transition: background 0.12s ease, opacity 0.12s ease;
+  }
+  .setting-row.full { grid-column: 1 / -1; }
+  .setting-row:hover { background: var(--row-hover); }
+  .setting-row.disabled { opacity: 0.46; }
+  .setting-row.disabled .row-ctrl { pointer-events: none; }
+  .setting-row.stacked {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .row-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+  }
+  .row-glyph {
+    width: 32px;
+    height: 32px;
+    display: grid;
+    place-items: center;
+    font-family: var(--icon);
+    font-size: 16px;
+    color: var(--fg-mid);
+    flex-shrink: 0;
+  }
+  .row-text { min-width: 0; flex: 1; }
+  .row-name {
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--fg);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .row-cat {
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--fg-dim);
+  }
+  .row-desc {
+    font-size: 11.5px;
+    color: var(--fg-dim);
+    margin-top: 1px;
+  }
+  .row-reason {
+    font-size: 11px;
+    color: var(--accent);
+    margin-top: 2px;
+  }
+
+  .row-ctrl {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  /* Native Fluent Switch */
+  .fl-switch {
+    position: relative;
+    width: 40px;
+    height: 20px;
+    display: inline-block;
+    flex-shrink: 0;
+  }
+  .fl-switch input { opacity: 0; width: 0; height: 0; }
+  .fl-track {
+    position: absolute;
+    inset: 0;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.56);
+    cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease;
+  }
+  .fl-track::after {
+    content: "";
+    position: absolute;
+    left: 3px;
+    top: 3px;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.85);
+    transition: transform 0.14s ease, background 0.14s ease;
+  }
+  .fl-switch input:checked + .fl-track {
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+  .fl-switch input:checked + .fl-track::after {
+    transform: translateX(20px);
+    background: #fff;
+  }
+
+  /* Segmented Choices */
+  .seg {
+    display: inline-flex;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--row-border);
+    border-radius: 5px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .seg-btn {
+    border: none;
+    background: transparent;
+    color: var(--fg-dim);
+    font-family: var(--font);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 4px 10px;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+  .seg-btn:hover { color: var(--fg); background: rgba(255, 255, 255, 0.05); }
+  .seg-btn.active {
+    background: var(--accent);
+    color: #fff;
+  }
+
+  /* Precision Sliders */
+  .slider-wrap {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding-left: 38px;
+  }
+  .fl-range {
+    -webkit-appearance: none;
+    appearance: none;
+    flex: 1;
+    height: 4px;
+    border-radius: 2px;
+    background: rgba(255, 255, 255, 0.16);
+    outline: none;
+    cursor: pointer;
+  }
+  .fl-range::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #ffffff;
+    border: 3px solid #2b2b2e;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+    transition: transform 0.1s ease;
+  }
+  .fl-range::-webkit-slider-thumb:hover { transform: scale(1.1); }
+  .val-num {
+    min-width: 44px;
+    text-align: right;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--fg-mid);
+  }
+
+  /* Fluent Buttons */
+  .fl-btn {
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 5px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-bottom-color: rgba(255, 255, 255, 0.05);
+    background: rgba(255, 255, 255, 0.065);
+    color: var(--fg);
+    font-family: var(--font);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background 0.12s ease;
+  }
+  .fl-btn:hover { background: rgba(255, 255, 255, 0.105); }
+  .fl-btn.accent {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .fl-btn.accent:hover { background: var(--accent-hover); }
+  .fl-btn.sm { height: 26px; padding: 0 10px; font-size: 12px; }
+  .fl-btn.danger { color: #ff8a80; }
+
+  .fl-num, .fl-text {
+    height: 28px;
+    padding: 0 8px;
+    border-radius: 5px;
+    border: 1px solid var(--field-border);
+    background: var(--field);
+    color: var(--fg);
+    font-family: var(--font);
+    font-size: 12px;
+    outline: none;
+  }
+  .fl-num { width: 72px; text-align: center; font-variant-numeric: tabular-nums; }
+  .fl-text { width: 210px; }
+  .fl-num:focus, .fl-text:focus { border-bottom: 1.5px solid var(--accent); }
+
+  /* Library Grid */
+  .lib-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+    flex-wrap: wrap;
+  }
+  .lib-filter {
+    width: 240px;
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 5px;
+    border: 1px solid var(--field-border);
+    background: var(--field);
+    color: var(--fg);
+    font-family: var(--font);
+    font-size: 12.5px;
+    outline: none;
+  }
+  .lib-filter:focus { border-bottom: 2px solid var(--accent); }
+  .lib-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(215px, 1fr));
+    gap: 8px;
+  }
+  .lib-card {
+    background: var(--row);
+    border: 1px solid var(--row-border);
+    border-radius: 6px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+  .lib-card:hover { background: var(--row-hover); border-color: rgba(255, 255, 255, 0.14); }
+  .lib-thumb {
+    position: relative;
+    aspect-ratio: 16 / 9;
+    background: #09090b;
+  }
+  .lib-thumb video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .lib-badges {
+    position: absolute;
+    top: 6px;
+    left: 6px;
+    display: flex;
+    gap: 4px;
+  }
+  .lib-badge {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: rgba(10, 132, 255, 0.88);
+    color: #fff;
+    box-shadow: 0 1px 4px rgba(0,0,0,0.4);
+  }
+  .lib-body { padding: 8px 10px; display: flex; flex-direction: column; gap: 7px; }
+  .lib-name { font-size: 12px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Monitor Cards */
+  .mon-card {
+    background: var(--row);
+    border: 1px solid var(--row-border);
+    border-radius: 6px;
+    padding: 10px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+  }
+  .mon-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+    flex: 1;
+  }
+  .mon-thumb {
+    width: 112px;
+    aspect-ratio: 16 / 9;
+    border-radius: 4px;
+    overflow: hidden;
+    background: #09090b;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    flex-shrink: 0;
+  }
+  .mon-thumb video { width: 100%; height: 100%; object-fit: cover; display: block; }
+
+  /* Logs Box */
+  .log-box {
+    background: rgba(10, 10, 12, 0.65);
+    border: 1px solid var(--row-border);
+    border-radius: 6px;
+    padding: 12px;
+    font-family: "Cascadia Code", Consolas, monospace;
+    font-size: 11.5px;
+    line-height: 1.55;
+    color: rgba(255, 255, 255, 0.82);
+    height: 410px;
+    overflow: auto;
+    white-space: pre-wrap;
+    user-select: text;
+  }
+
+  .toast {
+    position: fixed;
+    right: 20px;
+    bottom: 16px;
+    padding: 8px 14px;
+    border-radius: 6px;
+    background: rgba(28, 28, 32, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #fff;
+    font-size: 12.5px;
+    font-weight: 500;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    opacity: 0;
+    transform: translateY(8px);
+    transition: opacity 0.16s ease, transform 0.16s ease;
+    pointer-events: none;
+    z-index: 99;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
+  @media (max-width: 680px) {
+    .workspace { grid-template-columns: 58px 1fr; }
+    .sidebar { padding: 8px 6px 12px; }
+    .search-wrap, .nav-label, .nav-footer { display: none; }
+    .nav-item { justify-content: center; padding: 0; }
+    .rows-grid, .stage-grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <!-- Seamless Title Bar -->
+  <header class="titlebar" id="titlebar">
+    <div class="tb-drag" id="tbDrag">
+      <div class="tb-mark">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+          <path d="M6 4.5L20 12L6 19.5V4.5Z"/>
+        </svg>
+      </div>
+      <span class="tb-title">Pryslo</span>
+    </div>
+    <div class="tb-btns">
+      <button class="cap-btn" id="btnWinMin" title="Minimize">&#xE921;</button>
+      <button class="cap-btn" id="btnWinMax" title="Maximize">&#xE922;</button>
+      <button class="cap-btn close" id="btnWinClose" title="Close">&#xE8BB;</button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <!-- Left Sidebar -->
+    <aside class="sidebar">
+      <div class="search-wrap" id="searchWrap">
+        <input class="search-input" id="txtSearch" type="text" placeholder="Search settings" autocomplete="off" />
+        <span class="search-icon">&#xE721;</span>
+        <button class="search-clear" id="btnClearSearch" title="Clear">&#xE711;</button>
+      </div>
+
+      <nav class="nav-list" id="navList"></nav>
+
+      <div class="nav-footer">
+        <div class="stat-line"><span class="stat-dot" id="dotService"></span><span id="txtService">Service: ...</span></div>
+        <div class="stat-line"><span class="stat-dot" id="dotDesktop"></span><span id="txtDesktop">Desktop: ...</span></div>
+      </div>
+    </aside>
+
+    <!-- Main Scroll Area -->
+    <main class="page-wrap" id="pageWrap">
+      <div class="page-inner" id="pageInner"></div>
+    </main>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const bridge = window.chrome && window.chrome.webview;
+let appState = null;
+let activeTab = "wallpapers";
+let customizeTarget = "lock";
+let activeLog = "payload";
+let libFilter = "";
+let saveTimer = null;
+let searchQuery = "";
+
+const TABS = [
+  { id: "wallpapers", glyph: "\uEB9F", label: "Wallpapers" },
+  { id: "customize",  glyph: "\uE790", label: "Customize" },
+  { id: "library",    glyph: "\uE8B7", label: "Library" },
+  { id: "monitors",   glyph: "\uE7F4", label: "Monitors" },
+  { id: "power",      glyph: "\uE945", label: "Power & Pause" },
+  { sep: true },
+  { id: "system",     glyph: "\uE770", label: "System" },
+  { id: "logs",       glyph: "\uE9F9", label: "Logs" }
+];
+
+function post(msg) {
+  if (bridge) bridge.postMessage(msg);
+}
+
+function showToast(text) {
+  const el = document.getElementById("toast");
+  el.textContent = text;
+  el.classList.add("show");
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => el.classList.remove("show"), 2600);
+}
+
+function mediaUrl(path) {
+  if (!path) return "";
+  return "https://media.pryslo.local/stream?path=" + encodeURIComponent(path);
+}
+
+function baseName(path) {
+  if (!path) return "";
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
+
+function resolveSurfaceSrc(surfaceKey) {
+  const { config } = appState;
+  const lockSrc = config.lock.sourceMode === "folder" ? config.lock.previewPath : config.lock.videoPath;
+  if (surfaceKey === "lock") return lockSrc;
+  if (config.desktop.syncWithLock) return lockSrc;
+  return config.desktop.sourceMode === "folder" ? config.desktop.previewPath : config.desktop.videoPath;
+}
+
+function queueSave(immediate) {
+  if (!appState) return;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => post({ type: "saveConfig", config: appState.config }), immediate ? 10 : 170);
+}
+
+function navigateTo(tabId, subTarget) {
+  if (searchQuery) {
+    txtSearch.value = "";
+    searchQuery = "";
+    searchWrap.classList.remove("has-text");
+  }
+  activeTab = tabId;
+  if (subTarget) customizeTarget = subTarget;
+  renderSidebar();
+  renderPage();
+}
+
+/* Titlebar Drag + Caption Controls */
+document.getElementById("tbDrag").addEventListener("mousedown", e => {
+  if (e.button === 0 && e.detail === 1) post({ type: "dragWindow" });
+});
+document.getElementById("tbDrag").addEventListener("dblclick", () => post({ type: "winMax" }));
+document.getElementById("btnWinMin").onclick = () => post({ type: "winMin" });
+document.getElementById("btnWinMax").onclick = () => post({ type: "winMax" });
+document.getElementById("btnWinClose").onclick = () => post({ type: "winClose" });
+
+/* Search Box */
+const txtSearch = document.getElementById("txtSearch");
+const searchWrap = document.getElementById("searchWrap");
+txtSearch.addEventListener("input", () => {
+  searchQuery = txtSearch.value.trim().toLowerCase();
+  searchWrap.classList.toggle("has-text", searchQuery.length > 0);
+  renderSidebar();
+  renderPage();
+});
+document.getElementById("btnClearSearch").onclick = () => {
+  txtSearch.value = "";
+  searchQuery = "";
+  searchWrap.classList.remove("has-text");
+  renderSidebar();
+  renderPage();
+  txtSearch.focus();
+};
+
+function renderSidebar() {
+  const nav = document.getElementById("navList");
+  nav.innerHTML = "";
+  TABS.forEach(t => {
+    if (t.sep) {
+      const s = document.createElement("div");
+      s.className = "nav-sep";
+      nav.appendChild(s);
+      return;
+    }
+    const btn = document.createElement("button");
+    btn.className = "nav-item" + (!searchQuery && activeTab === t.id ? " active" : "");
+    btn.title = t.label;
+    btn.onclick = () => navigateTo(t.id);
+    const gl = document.createElement("span");
+    gl.className = "nav-glyph";
+    gl.textContent = t.glyph;
+    const lb = document.createElement("span");
+    lb.className = "nav-label";
+    lb.textContent = t.label;
+    btn.append(gl, lb);
+    nav.appendChild(btn);
+  });
+}
+
+/* Fluent Component Builders (zero unescaped innerHTML) */
+function makeRow({ glyph, name, desc, category, reason, full, disabled, controlEl, extraEl, searchTags }) {
+  const row = document.createElement("div");
+  row.className = "setting-row" + (full ? " full" : "") + (disabled ? " disabled" : "") + (extraEl ? " stacked" : "");
+  row.dataset.search = ((name || "") + " " + (desc || "") + " " + (category || "") + " " + (searchTags || "")).toLowerCase();
+
+  const top = document.createElement("div");
+  top.style.display = "flex";
+  top.style.alignItems = "center";
+  top.style.justifyContent = "space-between";
+  top.style.gap = "12px";
+  top.style.width = "100%";
+
+  const left = document.createElement("div");
+  left.className = "row-left";
+  const gl = document.createElement("span");
+  gl.className = "row-glyph";
+  gl.textContent = glyph || "\uE713";
+  const txt = document.createElement("div");
+  txt.className = "row-text";
+  const nm = document.createElement("div");
+  nm.className = "row-name";
+  nm.textContent = name;
+  if (category && searchQuery) {
+    const cat = document.createElement("span");
+    cat.className = "row-cat";
+    cat.textContent = category;
+    nm.appendChild(cat);
+  }
+  txt.appendChild(nm);
+  if (desc) {
+    const ds = document.createElement("div");
+    ds.className = "row-desc";
+    ds.textContent = desc;
+    txt.appendChild(ds);
+  }
+  if (disabled && reason) {
+    const rs = document.createElement("div");
+    rs.className = "row-reason";
+    rs.textContent = reason;
+    txt.appendChild(rs);
+  }
+  left.append(gl, txt);
+  top.appendChild(left);
+
+  if (controlEl) {
+    const ctrl = document.createElement("div");
+    ctrl.className = "row-ctrl";
+    ctrl.appendChild(controlEl);
+    top.appendChild(ctrl);
+  }
+  row.appendChild(top);
+  if (extraEl) row.appendChild(extraEl);
+  return row;
+}
+
+function makeSwitch(checked, onChange) {
+  const lbl = document.createElement("label");
+  lbl.className = "fl-switch";
+  const inp = document.createElement("input");
+  inp.type = "checkbox";
+  inp.checked = !!checked;
+  inp.onchange = () => onChange(inp.checked);
+  const tr = document.createElement("span");
+  tr.className = "fl-track";
+  lbl.append(inp, tr);
+  return lbl;
+}
+
+function makeSeg(options, currentVal, onPick) {
+  const seg = document.createElement("div");
+  seg.className = "seg";
+  options.forEach(opt => {
+    const b = document.createElement("button");
+    b.className = "seg-btn" + (String(opt.val) === String(currentVal) ? " active" : "");
+    b.textContent = opt.label;
+    b.onclick = () => onPick(opt.val);
+    seg.appendChild(b);
+  });
+  return seg;
+}
+
+function makeSlider(min, max, step, val, fmt, onInput) {
+  const wrap = document.createElement("div");
+  wrap.className = "slider-wrap";
+  const rng = document.createElement("input");
+  rng.type = "range";
+  rng.className = "fl-range";
+  rng.min = min; rng.max = max; rng.step = step; rng.value = val;
+  const num = document.createElement("span");
+  num.className = "val-num";
+  num.textContent = fmt(val);
+  rng.oninput = () => {
+    const v = Number(rng.value);
+    num.textContent = fmt(v);
+    onInput(v);
+  };
+  wrap.append(rng, num);
+  return wrap;
+}
+
+function makeButton(label, cls, onClick) {
+  const b = document.createElement("button");
+  b.className = "fl-btn" + (cls ? " " + cls : "");
+  b.textContent = label;
+  b.onclick = onClick;
+  return b;
+}
+
+function sectionHeader(text, actionLabel, onAction) {
+  const row = document.createElement("div");
+  row.className = "section-row";
+  const h = document.createElement("div");
+  h.className = "section-title";
+  h.textContent = text;
+  row.appendChild(h);
+  if (actionLabel && onAction) {
+    const b = document.createElement("button");
+    b.className = "link-btn";
+    b.textContent = actionLabel;
+    b.onclick = onAction;
+    row.appendChild(b);
+  }
+  return row;
+}
+
+function buildSurfaceOverlay(isLock, dimOpacity) {
+  const frag = document.createDocumentFragment();
+  const dim = document.createElement("div");
+  dim.className = "thumb-dim";
+  dim.style.opacity = String(dimOpacity || 0);
+  frag.appendChild(dim);
+
+  const now = new Date();
+  const hhmm = String(now.getHours()).padStart(2, "0") + ":" + String(now.getMinutes()).padStart(2, "0");
+
+  if (isLock) {
+    const ov = document.createElement("div");
+    ov.className = "thumb-overlay-lock";
+    const clk = document.createElement("div");
+    clk.className = "thumb-clock";
+    clk.textContent = hhmm;
+    const dt = document.createElement("div");
+    dt.className = "thumb-date";
+    dt.textContent = now.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+    ov.append(clk, dt);
+    frag.appendChild(ov);
+  } else {
+    const ov = document.createElement("div");
+    ov.className = "thumb-overlay-desk";
+    const icons = document.createElement("div");
+    icons.className = "thumb-icons";
+    for (let i = 0; i < 3; i++) {
+      const sq = document.createElement("div");
+      sq.className = "thumb-icon-sq";
+      icons.appendChild(sq);
+    }
+    const bar = document.createElement("div");
+    bar.className = "thumb-taskbar";
+    for (let i = 0; i < 4; i++) {
+      const d = document.createElement("div");
+      d.className = "thumb-tb-dot";
+      bar.appendChild(d);
+    }
+    ov.append(icons, bar);
+    frag.appendChild(ov);
+  }
+  return frag;
+}
+
+function makeVideoElement(src, stretch, speed) {
+  const v = document.createElement("video");
+  v.autoplay = true;
+  v.muted = true;
+  v.loop = true;
+  v.playsInline = true;
+  v.style.objectFit = stretch === "fit" ? "contain" : (stretch === "stretch" ? "fill" : "cover");
+  v.playbackRate = Number(speed || 1.0);
+  v.onloadedmetadata = () => { v.playbackRate = Number(speed || 1.0); };
+  v.src = mediaUrl(src);
+  return v;
+}
+
+function buildLibraryCard(item) {
+  const { config } = appState;
+  const onLock = config.lock.sourceMode === "file" && config.lock.videoPath === item.path;
+  const onDesk = config.desktop.syncWithLock
+    ? onLock
+    : (config.desktop.sourceMode === "file" && config.desktop.videoPath === item.path);
+
+  const card = document.createElement("div");
+  card.className = "lib-card";
+  const th = document.createElement("div");
+  th.className = "lib-thumb";
+  const v = document.createElement("video");
+  v.muted = true; v.loop = true; v.preload = "metadata";
+  v.src = mediaUrl(item.path);
+  v.onmouseenter = () => v.play().catch(() => {});
+  v.onmouseleave = () => v.pause();
+  th.appendChild(v);
+
+  if (onLock || onDesk) {
+    const badges = document.createElement("div");
+    badges.className = "lib-badges";
+    if (onLock) {
+      const b = document.createElement("span");
+      b.className = "lib-badge";
+      b.textContent = "Lock";
+      badges.appendChild(b);
+    }
+    if (onDesk) {
+      const b = document.createElement("span");
+      b.className = "lib-badge";
+      b.textContent = "Desktop";
+      badges.appendChild(b);
+    }
+    th.appendChild(badges);
+  }
+
+  const body = document.createElement("div");
+  body.className = "lib-body";
+  const nm = document.createElement("div");
+  nm.className = "lib-name";
+  nm.textContent = item.name;
+  nm.title = item.path;
+
+  const row = document.createElement("div");
+  row.style.display = "flex"; row.style.gap = "5px";
+  row.append(
+    makeButton("Lock", "sm", () => post({ type: "applyVideo", target: "lock", path: item.path })),
+    makeButton("Desktop", "sm", () => post({ type: "applyVideo", target: "desktop", path: item.path })),
+    makeButton("Both", "accent sm", () => post({ type: "applyVideo", target: "both", path: item.path }))
+  );
+  body.append(nm, row);
+  card.append(th, body);
+  return card;
+}
+
+/* Setting Builders */
+function customizeRows(key) {
+  const s = appState.config[key];
+  const isDesk = key === "desktop";
+  const cat = isDesk ? "Desktop" : "Lock Screen";
+  const isFolder = s.sourceMode === "folder";
+
+  const visual = [
+    makeRow({
+      glyph: "\uE799",
+      name: "Scaling mode",
+      desc: "How video proportions fit your screen",
+      category: cat,
+      searchTags: `${key} scale fill fit stretch`,
+      controlEl: makeSeg([
+        { label: "Fill", val: "fill" },
+        { label: "Fit", val: "fit" },
+        { label: "Stretch", val: "stretch" }
+      ], s.stretch, v => { s.stretch = v; renderPage(); queueSave(true); })
+    }),
+    makeRow({
+      glyph: "\uE706",
+      name: "Background dimming",
+      desc: isDesk ? "Darken behind desktop icons for readability" : "Darken behind lock clock and status text",
+      category: cat,
+      searchTags: `${key} dim brightness opacity dark contrast`,
+      extraEl: makeSlider(0, 80, 1, Math.round((s.dimOpacity || 0) * 100), v => `${v}%`, v => {
+        s.dimOpacity = v / 100.0;
+        const dimEl = document.querySelector(".custom-thumb .thumb-dim");
+        if (dimEl) dimEl.style.opacity = String(s.dimOpacity);
+        queueSave(false);
+      })
+    }),
+    makeRow({
+      glyph: "\uEC57",
+      name: "Playback speed",
+      desc: "Slow down or speed up video tempo",
+      category: cat,
+      searchTags: `${key} speed tempo rate`,
+      extraEl: makeSlider(0.25, 2.0, 0.05, Number(s.playbackSpeed || 1.0), v => `${Number(v).toFixed(2)}x`, v => {
+        s.playbackSpeed = v;
+        queueSave(false);
+      })
+    }),
+    makeRow({
+      glyph: "\uE767",
+      name: "Play audio",
+      desc: "Unmute video audio track (muted by default)",
+      category: cat,
+      searchTags: `${key} sound mute audio volume`,
+      controlEl: makeSwitch(!s.muted, val => {
+        s.muted = !val;
+        if (val && (!s.volume || s.volume <= 0.01)) s.volume = 0.5;
+        renderPage();
+        queueSave(true);
+      }),
+      extraEl: !s.muted ? makeSlider(0, 100, 1, Math.round((s.volume || 0) * 100), v => `${v}%`, v => {
+        s.volume = v / 100.0;
+        queueSave(false);
+      }) : null
+    })
+  ];
+
+  const perf = [
+    makeRow({
+      glyph: "\uE9D9",
+      name: "Frame rate cap",
+      desc: isDesk ? "Limit GPU frame pacing on the desktop" : "Native uses zero-copy compositor; lower caps use FrameServer pacing",
+      category: cat,
+      searchTags: `${key} fps frame rate 30 60 24 native`,
+      controlEl: makeSeg([
+        { label: "Native", val: 0 },
+        { label: "60 FPS", val: 60 },
+        { label: "30 FPS", val: 30 },
+        { label: "24 FPS", val: 24 }
+      ], s.fpsCap, v => { s.fpsCap = Number(v); renderPage(); queueSave(true); })
+    }),
+    makeRow({
+      glyph: "\uE8B1",
+      name: "Playlist order",
+      desc: isFolder ? "Rotation order when cycling videos in folder" : "Select a folder source on Wallpapers to enable playlists",
+      category: cat,
+      disabled: !isFolder,
+      reason: !isFolder ? "Available when source is a folder" : "",
+      searchTags: `${key} folder playlist shuffle sequential`,
+      controlEl: makeSeg([
+        { label: "Sequential", val: "sequential" },
+        { label: "Shuffle", val: "shuffle" },
+        { label: "Fixed", val: "fixed" }
+      ], s.playlistOrder, v => { s.playlistOrder = v; renderPage(); queueSave(true); })
+    })
+  ];
+
+  if (isDesk) {
+    perf.push(makeRow({
+      glyph: "\uE950",
+      name: "Hardware video decode",
+      desc: "Use GPU NVDEC / QuickSync / VCN decoding (recommended)",
+      category: cat,
+      searchTags: "desktop gpu hardware acceleration decode dxva",
+      controlEl: makeSwitch(s.hardwareDecode, val => { s.hardwareDecode = val; renderPage(); queueSave(true); })
+    }));
+    perf.push(makeRow({
+      glyph: "\uE895",
+      name: "Smooth loop fade",
+      desc: "Dip-to-black crossfade across loop boundary to hide jump cuts",
+      category: cat,
+      searchTags: "desktop loop fade crossfade seamless jumpcut",
+      controlEl: makeSeg([
+        { label: "Off", val: 0 },
+        { label: "0.4s", val: 0.4 },
+        { label: "0.8s", val: 0.8 },
+        { label: "1.2s", val: 1.2 }
+      ], s.loopFadeSec || 0, v => { s.loopFadeSec = Number(v); renderPage(); queueSave(true); })
+    }));
+    perf.push(makeRow({
+      glyph: "\uE74F",
+      name: "Auto-mute on other audio",
+      desc: "Mute wallpaper automatically while Spotify, browser, or Discord plays",
+      category: cat,
+      disabled: s.muted,
+      reason: s.muted ? "Active when Play audio is enabled" : "",
+      searchTags: "desktop mute duck audio spotify browser",
+      controlEl: makeSwitch(!!s.autoMuteOnOtherAudio, val => { s.autoMuteOnOtherAudio = val; renderPage(); queueSave(true); })
+    }));
+  }
+
+  // Loop Trim Points (Start / End sec)
+  const trimCtrl = document.createElement("div");
+  trimCtrl.className = "btn-group";
+  const inpStart = document.createElement("input");
+  inpStart.type = "number"; inpStart.min = "0"; inpStart.step = "0.5";
+  inpStart.className = "fl-num";
+  inpStart.value = String(Number(s.trimStartSec || 0));
+  inpStart.title = "Loop start (seconds)";
+  inpStart.onchange = () => { s.trimStartSec = Math.max(0, Number(inpStart.value) || 0); queueSave(true); };
+
+  const sepTxt = document.createElement("span");
+  sepTxt.className = "row-desc";
+  sepTxt.textContent = "to";
+
+  const inpEnd = document.createElement("input");
+  inpEnd.type = "number"; inpEnd.min = "0"; inpEnd.step = "0.5";
+  inpEnd.className = "fl-num";
+  inpEnd.value = String(Number(s.trimEndSec || 0));
+  inpEnd.title = "Loop end in seconds (0 = end of video)";
+  inpEnd.onchange = () => { s.trimEndSec = Math.max(0, Number(inpEnd.value) || 0); queueSave(true); };
+
+  trimCtrl.append(inpStart, sepTxt, inpEnd, makeButton("Reset", "sm", () => {
+    s.trimStartSec = 0; s.trimEndSec = 0;
+    renderPage(); queueSave(true);
+  }));
+
+  perf.push(makeRow({
+    glyph: "\uE8C6",
+    name: "Loop trim points (seconds)",
+    desc: "Loop a custom clip (Start to End, 0 = full video) without re-encoding",
+    category: cat,
+    searchTags: `${key} trim loop cut start end clip`,
+    controlEl: trimCtrl
+  }));
+
+  perf.push(makeRow({
+    glyph: "\uE823",
+    name: "Playlist rotation timer",
+    desc: isFolder ? "Automatically switch folder videos on a schedule" : "Select a folder source on Wallpapers to schedule rotation",
+    category: cat,
+    disabled: !isFolder,
+    reason: !isFolder ? "Available when source is a folder" : "",
+    searchTags: `${key} playlist timer interval rotate schedule`,
+    controlEl: makeSeg([
+      { label: "On end", val: 0 },
+      { label: "1m", val: 60 },
+      { label: "5m", val: 300 },
+      { label: "15m", val: 900 },
+      { label: "1h", val: 3600 }
+    ], s.playlistIntervalSec || 0, v => { s.playlistIntervalSec = Number(v); renderPage(); queueSave(true); })
+  }));
+
+  const effects = [];
+  if (isDesk) {
+    effects.push(
+      makeRow({
+        glyph: "\uE8B0",
+        name: "Cursor 2.5D parallax",
+        desc: "Subtle GPU-composited depth shift following your mouse cursor",
+        category: cat,
+        searchTags: "desktop mouse cursor parallax 3d depth motion",
+        extraEl: makeSlider(0, 100, 5, Math.round((s.parallaxStrength || 0) * 100), v => v === 0 ? "Off" : `${v}%`, v => {
+          s.parallaxStrength = v / 100.0;
+          queueSave(false);
+        })
+      }),
+      makeRow({
+        glyph: "\uE8D6",
+        name: "Audio spectrum visualizer",
+        desc: "Lightweight WASAPI loopback bars reacting to system audio",
+        category: cat,
+        searchTags: "desktop audio visualizer spectrum music bass wasapi",
+        controlEl: makeSwitch(!!s.visualizerEnabled, val => { s.visualizerEnabled = val; renderPage(); queueSave(true); }),
+        extraEl: s.visualizerEnabled ? makeSlider(10, 100, 5, Math.round((s.visualizerOpacity ?? 0.75) * 100), v => `${v}%`, v => {
+          s.visualizerOpacity = v / 100.0;
+          queueSave(false);
+        }) : null
+      }),
+      makeRow({
+        glyph: "\uE9D2",
+        name: "Desktop HUD widget",
+        desc: "Native Direct2D pill showing live Clock & Date in top-right corner",
+        category: cat,
+        searchTags: "desktop widget hud clock date telemetry",
+        controlEl: makeSwitch(!!s.widgetEnabled, val => { s.widgetEnabled = val; renderPage(); queueSave(true); })
+      }),
+      makeRow({
+        glyph: "\uE950",
+        name: "Widget CPU & RAM stats",
+        desc: "Display live processor and memory usage inside the Desktop HUD",
+        category: cat,
+        disabled: !s.widgetEnabled,
+        reason: !s.widgetEnabled ? "Enable Desktop HUD widget first" : "",
+        searchTags: "desktop widget cpu ram stats telemetry",
+        controlEl: makeSwitch(s.widgetShowStats !== false, val => { s.widgetShowStats = val; renderPage(); queueSave(true); })
+      })
+    );
+  }
+
+  return { visual, perf, effects };
+}
+
+function powerRows() {
+  const { power, desktop } = appState.config;
+  return {
+    occlusion: [
+      makeRow({
+        glyph: "\uE7FC",
+        name: "Pause for fullscreen apps",
+        desc: "Automatically suspend playback while games or fullscreen videos run",
+        category: "Power",
+        searchTags: "fullscreen game pause occlusion",
+        controlEl: makeSwitch(desktop.pauseOnFullscreen, v => { desktop.pauseOnFullscreen = v; renderPage(); queueSave(true); })
+      }),
+      makeRow({
+        glyph: "\uE737",
+        name: "Pause under maximized windows",
+        desc: "Per-monitor check pauses displays covered by a maximized window",
+        category: "Power",
+        searchTags: "maximized occlusion monitor pause",
+        controlEl: makeSwitch(desktop.pauseOnMaximized, v => { desktop.pauseOnMaximized = v; renderPage(); queueSave(true); })
+      }),
+      makeRow({
+        glyph: "\uE7F8",
+        name: "Pause when display turns off",
+        desc: "Suspend decoding when monitors enter standby",
+        category: "Power",
+        searchTags: "screen display off sleep",
+        controlEl: makeSwitch(power.pauseOnDisplayOff, v => { power.pauseOnDisplayOff = v; renderPage(); queueSave(true); })
+      }),
+      makeRow({
+        glyph: "\uE74C",
+        name: "Pause for specific apps",
+        desc: "Comma-separated .exe names (e.g. obs64.exe, blender.exe)",
+        category: "Power",
+        searchTags: "pause apps process rules obs blender game",
+        controlEl: (() => {
+          const inp = document.createElement("input");
+          inp.type = "text";
+          inp.className = "fl-text";
+          inp.placeholder = "obs64.exe, blender.exe";
+          inp.value = desktop.pauseApps || "";
+          inp.onchange = () => { desktop.pauseApps = inp.value.trim(); queueSave(true); };
+          return inp;
+        })()
+      })
+    ],
+    battery: [
+      makeRow({
+        glyph: "\uEBAA",
+        name: "Pause on Battery Saver",
+        desc: "Zero CPU/GPU usage whenever Windows Energy Saver turns on",
+        category: "Power",
+        searchTags: "battery saver energy power",
+        controlEl: makeSwitch(power.pauseOnBatterySaver, v => { power.pauseOnBatterySaver = v; renderPage(); queueSave(true); })
+      }),
+      makeRow({
+        glyph: "\uE83F",
+        name: "Pause whenever unplugged",
+        desc: "Freeze on Frame-0 static poster as soon as AC charger is unplugged",
+        category: "Power",
+        searchTags: "battery unplugged laptop",
+        controlEl: makeSwitch(power.pauseOnBattery, v => { power.pauseOnBattery = v; renderPage(); queueSave(true); })
+      }),
+      makeRow({
+        glyph: "\uEA68",
+        name: "Battery frame rate limit",
+        desc: "Cap frame rate while on battery if not paused completely",
+        category: "Power",
+        disabled: power.pauseOnBattery,
+        reason: power.pauseOnBattery ? "Inactive while Pause whenever unplugged is on" : "",
+        searchTags: "battery fps cap limit",
+        controlEl: makeSeg([
+          { label: "Unchanged", val: 0 },
+          { label: "30 FPS", val: 30 },
+          { label: "24 FPS", val: 24 },
+          { label: "15 FPS", val: 15 }
+        ], power.batteryFpsCap, v => { power.batteryFpsCap = Number(v); renderPage(); queueSave(true); })
+      }),
+      makeRow({
+        glyph: "\uE950",
+        name: "Pin to integrated GPU (iGPU)",
+        desc: "Keep discrete NVIDIA/AMD GPU asleep on dual-GPU laptops",
+        category: "Power",
+        searchTags: "laptop igpu dgpu optimus battery gpu power",
+        controlEl: makeSwitch(desktop.preferIntegratedGpu !== false, v => { desktop.preferIntegratedGpu = v; renderPage(); queueSave(true); })
+      })
+    ],
+    oled: [
+      makeRow({
+        glyph: "\uE708",
+        name: "OLED true-black idle timeout",
+        desc: "Fade desktop to #000000 and pause after keyboard/mouse inactivity",
+        category: "Power",
+        searchTags: "oled burn in black idle dim timeout",
+        controlEl: makeSeg([
+          { label: "Off", val: 0 },
+          { label: "3m", val: 3 },
+          { label: "5m", val: 5 },
+          { label: "10m", val: 10 },
+          { label: "15m", val: 15 }
+        ], desktop.oledIdleMinutes || 0, v => { desktop.oledIdleMinutes = Number(v); renderPage(); queueSave(true); })
+      }),
+      makeRow({
+        glyph: "\uE7C2",
+        name: "Subtle OLED pixel-shift",
+        desc: "Slowly drift wallpaper by ±3 px to prevent static element burn-in",
+        category: "Power",
+        searchTags: "oled burn in pixel shift drift",
+        controlEl: makeSwitch(!!desktop.oledPixelShift, v => { desktop.oledPixelShift = v; renderPage(); queueSave(true); })
+      })
+    ]
+  };
+}
+
+function systemRows() {
+  const { status } = appState;
+  const svcBtns = document.createElement("div");
+  svcBtns.className = "btn-group";
+  svcBtns.append(
+    makeButton(status.serviceRunning ? "Reinstall" : "Install & Start", "accent sm", () => post({ type: "serviceAction", action: "install" })),
+    makeButton("Uninstall", "danger sm", () => post({ type: "serviceAction", action: "uninstall" }))
+  );
+
+  const deskBtns = document.createElement("div");
+  deskBtns.className = "btn-group";
+  deskBtns.append(
+    makeButton("Start", "sm", () => post({ type: "desktopAction", action: "start" })),
+    makeButton("Pause / Play", "sm", () => post({ type: "desktopAction", action: "pause" })),
+    makeButton("Stop", "danger sm", () => post({ type: "desktopAction", action: "stop" }))
+  );
+
+  return [
+    makeRow({
+      glyph: "\uE770",
+      name: "Boot service (PrysloService)",
+      desc: `${status.serviceState} — enables Lock Screen wallpaper on cold boot before sign-in`,
+      category: "System",
+      searchTags: "service boot local system uac install",
+      controlEl: svcBtns
+    }),
+    makeRow({
+      glyph: "\uE7F4",
+      name: "Desktop background engine",
+      desc: status.desktopPid ? `Running (PID ${status.desktopPid}, ${status.desktopMemMB.toFixed(1)} MB) with Tray icon` : "Stopped",
+      category: "System",
+      searchTags: "desktop engine process tray start stop",
+      controlEl: deskBtns
+    }),
+    makeRow({
+      glyph: "\uE8A9",
+      name: "Desktop & Start Menu shortcuts",
+      desc: "Add Pryslo Studio shortcuts for quick access",
+      category: "System",
+      searchTags: "shortcut pin start menu desktop",
+      controlEl: makeButton("Create shortcuts", "accent sm", () => post({ type: "createShortcuts" }))
+    })
+  ];
+}
+
+/* Page Renderers */
+function renderWallpapersPage(root) {
+  const { config, status, library } = appState;
+
+  // Actionable Setup / Health Notice (only shown when something needs attention)
+  if (config.lock.enabled && !status.serviceRunning) {
+    const bar = document.createElement("div");
+    bar.className = "notice-bar";
+    const left = document.createElement("div");
+    left.className = "notice-left";
+    const gl = document.createElement("span");
+    gl.className = "notice-glyph";
+    gl.textContent = "\uE946";
+    const txt = document.createElement("div");
+    const t = document.createElement("div");
+    t.className = "notice-title";
+    t.textContent = "Install background service for cold-boot Lock Screen";
+    const d = document.createElement("div");
+    d.className = "notice-desc";
+    d.textContent = "PrysloService is currently not running. Install it once (UAC) so live Lock Screen works before you sign in.";
+    txt.append(t, d);
+    left.append(gl, txt);
+    bar.append(left, makeButton("Install Service", "accent sm", () => post({ type: "serviceAction", action: "install" })));
+    root.appendChild(bar);
+  } else if ((config.desktop.enabled || config.desktop.syncWithLock) && !status.desktopPid) {
+    const bar = document.createElement("div");
+    bar.className = "notice-bar warn";
+    const left = document.createElement("div");
+    left.className = "notice-left";
+    const gl = document.createElement("span");
+    gl.className = "notice-glyph";
+    gl.textContent = "\uE7BA";
+    const txt = document.createElement("div");
+    const t = document.createElement("div");
+    t.className = "notice-title";
+    t.textContent = "Desktop engine is not running";
+    const d = document.createElement("div");
+    d.className = "notice-desc";
+    d.textContent = "Desktop wallpaper is enabled but the background engine is stopped.";
+    txt.append(t, d);
+    left.append(gl, txt);
+    bar.append(left, makeButton("Start Engine", "accent sm", () => post({ type: "desktopAction", action: "start" })));
+    root.appendChild(bar);
+  }
+
+  // Side-by-side Live Stage
+  const stage = document.createElement("div");
+  stage.className = "stage-grid";
+
+  const surfaces = [
+    {
+      key: "lock",
+      title: "Lock Screen",
+      isLock: true,
+      enabled: config.lock.enabled,
+      tag: config.lock.enabled ? (status.lockAttached ? "Attached" : "Armed") : "Off",
+      tagOk: config.lock.enabled,
+      src: resolveSurfaceSrc("lock"),
+      dim: config.lock.dimOpacity || 0,
+      sourceLabel: config.lock.sourceMode === "folder"
+        ? `Folder: ${baseName(config.lock.folderPath)}`
+        : (config.lock.videoPath ? baseName(config.lock.videoPath) : "No video selected"),
+      sourceFull: config.lock.sourceMode === "folder" ? config.lock.folderPath : (config.lock.videoPath || "")
+    },
+    {
+      key: "desktop",
+      title: "Desktop",
+      isLock: false,
+      enabled: config.desktop.enabled || config.desktop.syncWithLock,
+      tag: status.desktopPid ? `Playing · ${status.desktopMemMB.toFixed(1)} MB` : (config.desktop.enabled ? "Stopped" : "Off"),
+      tagOk: !!status.desktopPid,
+      src: resolveSurfaceSrc("desktop"),
+      dim: config.desktop.dimOpacity || 0,
+      sourceLabel: config.desktop.syncWithLock
+        ? "Mirroring Lock Screen"
+        : (config.desktop.sourceMode === "folder"
+          ? `Folder: ${baseName(config.desktop.folderPath)}`
+          : (config.desktop.videoPath ? baseName(config.desktop.videoPath) : "No video selected")),
+      sourceFull: config.desktop.syncWithLock ? "" : (config.desktop.sourceMode === "folder" ? config.desktop.folderPath : (config.desktop.videoPath || ""))
+    }
+  ];
+
+  surfaces.forEach(sf => {
+    const card = document.createElement("div");
+    card.className = "stage-card";
+
+    const thumb = document.createElement("div");
+    thumb.className = "stage-thumb";
+    if (sf.src) {
+      const surfCfg = sf.key === "lock" ? config.lock : config.desktop;
+      thumb.appendChild(makeVideoElement(sf.src, surfCfg.stretch, surfCfg.playbackSpeed));
+    } else {
+      const emp = document.createElement("div");
+      emp.className = "stage-empty";
+      const ic = document.createElement("span");
+      ic.className = "stage-empty-icon";
+      ic.textContent = "\uE8B2";
+      const tx = document.createElement("span");
+      tx.className = "stage-empty-txt";
+      tx.textContent = "No video selected";
+      emp.append(ic, tx);
+      thumb.appendChild(emp);
+    }
+    thumb.appendChild(buildSurfaceOverlay(sf.isLock, sf.dim));
+
+    const body = document.createElement("div");
+    body.className = "stage-body";
+
+    const top = document.createElement("div");
+    top.className = "stage-top";
+    const tw = document.createElement("div");
+    tw.className = "stage-title-wrap";
+    const tt = document.createElement("span");
+    tt.className = "stage-title";
+    tt.textContent = sf.title;
+    const pl = document.createElement("span");
+    pl.className = "pill" + (sf.tagOk ? " ok" : "");
+    pl.textContent = sf.tag;
+    tw.append(tt, pl);
+
+    const sw = makeSwitch(sf.enabled, val => {
+      if (sf.isLock) {
+        config.lock.enabled = val;
+      } else {
+        config.desktop.enabled = val;
+        if (!val) config.desktop.syncWithLock = false;
+      }
+      renderPage();
+      queueSave(true);
+    });
+    top.append(tw, sw);
+
+    const srcLbl = document.createElement("div");
+    srcLbl.className = "stage-source";
+    srcLbl.textContent = sf.sourceLabel;
+    if (sf.sourceFull) srcLbl.title = sf.sourceFull;
+
+    const acts = document.createElement("div");
+    acts.className = "stage-actions";
+    const leftBtns = document.createElement("div");
+    leftBtns.className = "btn-group";
+    if (sf.key === "desktop" && config.desktop.syncWithLock) {
+      leftBtns.append(makeButton("Use separate video", "sm", () => {
+        config.desktop.syncWithLock = false;
+        config.desktop.enabled = true;
+        renderPage();
+        queueSave(true);
+      }));
+    } else {
+      leftBtns.append(
+        makeButton("Choose Video...", "accent sm", () => post({ type: "browseFile", target: sf.key })),
+        makeButton("Folder...", "sm", () => post({ type: "browseFolder", target: sf.key }))
+      );
+      if (sf.src) {
+        leftBtns.append(makeButton("Clear", "danger sm", () => post({ type: "clearSurface", target: sf.key })));
+      }
+    }
+    const rightBtn = document.createElement("button");
+    rightBtn.className = "link-btn";
+    rightBtn.textContent = "Customize →";
+    rightBtn.onclick = () => navigateTo("customize", sf.key);
+    acts.append(leftBtns, rightBtn);
+
+    body.append(top, srcLbl, acts);
+    card.append(thumb, body);
+    stage.appendChild(card);
+  });
+
+  root.appendChild(stage);
+
+  // Quick Actions Row
+  const quickGrid = document.createElement("div");
+  quickGrid.className = "rows-grid";
+  const bothBtns = document.createElement("div");
+  bothBtns.className = "btn-group";
+  bothBtns.append(
+    makeButton("Video...", "accent sm", () => post({ type: "browseFile", target: "both" })),
+    makeButton("Folder...", "sm", () => post({ type: "browseFolder", target: "both" }))
+  );
+
+  quickGrid.append(
+    makeRow({
+      glyph: "\uE8B9",
+      name: "Apply same wallpaper to both",
+      desc: "Set one video or folder for both (or drag & drop a file anywhere)",
+      controlEl: bothBtns
+    }),
+    makeRow({
+      glyph: "\uE895",
+      name: "Mirror Lock Screen on Desktop",
+      desc: "Keep Desktop automatically synced with your Lock Screen",
+      controlEl: makeSwitch(config.desktop.syncWithLock, val => {
+        config.desktop.syncWithLock = val;
+        if (val) config.desktop.enabled = true;
+        renderPage();
+        queueSave(true);
+      })
+    })
+  );
+
+  if (status.desktopPid) {
+    const playBtns = document.createElement("div");
+    playBtns.className = "btn-group";
+    playBtns.append(
+      makeButton("Pause / Resume", "sm", () => post({ type: "desktopAction", action: "pause" })),
+      makeButton("Next Video", "sm", () => post({ type: "desktopAction", action: "next" }))
+    );
+    quickGrid.append(makeRow({
+      glyph: "\uE768",
+      name: "Live playback controls",
+      desc: "Pause, resume, or skip to the next video in a folder playlist",
+      full: true,
+      controlEl: playBtns
+    }));
+  }
+
+  root.appendChild(quickGrid);
+
+  // Quick Library Picker
+  const lib = library || [];
+  if (lib.length > 0) {
+    root.appendChild(sectionHeader("Your Videos", lib.length > 4 ? `View all (${lib.length}) →` : "Open Library →", () => navigateTo("library")));
+    const lgrid = document.createElement("div");
+    lgrid.className = "lib-grid";
+    lib.slice(0, 4).forEach(item => lgrid.appendChild(buildLibraryCard(item)));
+    root.appendChild(lgrid);
+  }
+}
+
+function renderCustomizePage(root) {
+  const { config } = appState;
+  const key = customizeTarget;
+  const s = config[key];
+  const src = resolveSurfaceSrc(key);
+
+  // Live Preview Banner for the selected surface
+  const banner = document.createElement("div");
+  banner.className = "custom-banner";
+
+  const thumb = document.createElement("div");
+  thumb.className = "custom-thumb";
+  if (src) thumb.appendChild(makeVideoElement(src, s.stretch, s.playbackSpeed));
+  thumb.appendChild(buildSurfaceOverlay(key === "lock", s.dimOpacity || 0));
+
+  const info = document.createElement("div");
+  info.style.flex = "1";
+  info.style.minWidth = "0";
+  const ttl = document.createElement("div");
+  ttl.style.fontWeight = "600";
+  ttl.style.fontSize = "13.5px";
+  ttl.textContent = key === "lock" ? "Lock Screen Appearance" : "Desktop Appearance";
+  const sub = document.createElement("div");
+  sub.className = "row-desc";
+  sub.textContent = src
+    ? `Previewing: ${baseName(src)}${key === "desktop" && config.desktop.syncWithLock ? " (Mirrored from Lock Screen)" : ""}`
+    : "No video selected yet — choose a video on Wallpapers to preview live.";
+  info.append(ttl, sub);
+
+  banner.append(thumb, info);
+  root.appendChild(banner);
+
+  const groups = customizeRows(key);
+  root.appendChild(sectionHeader("Visuals & Audio"));
+  const g1 = document.createElement("div");
+  g1.className = "rows-grid";
+  groups.visual.forEach(r => g1.appendChild(r));
+  root.appendChild(g1);
+
+  root.appendChild(sectionHeader("Performance & Playback"));
+  const g2 = document.createElement("div");
+  g2.className = "rows-grid";
+  groups.perf.forEach(r => g2.appendChild(r));
+  root.appendChild(g2);
+
+  if (groups.effects && groups.effects.length > 0) {
+    root.appendChild(sectionHeader("Desktop Effects & Widgets"));
+    const g3 = document.createElement("div");
+    g3.className = "rows-grid";
+    groups.effects.forEach(r => g3.appendChild(r));
+    root.appendChild(g3);
+  }
+}
+
+function renderLibraryPage(root) {
+  const bar = document.createElement("div");
+  bar.className = "lib-toolbar";
+
+  const left = document.createElement("div");
+  left.style.display = "flex";
+  left.style.alignItems = "center";
+  left.style.gap = "10px";
+  const inp = document.createElement("input");
+  inp.className = "lib-filter";
+  inp.type = "text";
+  inp.placeholder = "Filter videos by name...";
+  inp.value = libFilter;
+
+  const cnt = document.createElement("span");
+  cnt.className = "row-desc";
+  left.append(inp, cnt);
+
+  bar.append(left, makeButton("Import Video...", "accent sm", () => post({ type: "browseFile", target: "both" })));
+  root.appendChild(bar);
+
+  const gridHost = document.createElement("div");
+  root.appendChild(gridHost);
+
+  function refreshGrid() {
+    gridHost.innerHTML = "";
+    const all = appState.library || [];
+    const q = libFilter.trim().toLowerCase();
+    const filtered = q ? all.filter(x => x.name.toLowerCase().includes(q)) : all;
+    cnt.textContent = `${filtered.length} video${filtered.length === 1 ? "" : "s"}`;
+
+    if (filtered.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "row-desc";
+      empty.style.marginTop = "16px";
+      empty.textContent = all.length === 0
+        ? "No .mp4, .mkv, or .webm files found in your Videos folder or C:\\ProgramData\\Pryslo yet."
+        : "No videos match that filter.";
+      gridHost.appendChild(empty);
+      return;
+    }
+
+    const grid = document.createElement("div");
+    grid.className = "lib-grid";
+    filtered.forEach(item => grid.appendChild(buildLibraryCard(item)));
+    gridHost.appendChild(grid);
+  }
+
+  inp.oninput = () => {
+    libFilter = inp.value;
+    refreshGrid();
+  };
+  refreshGrid();
+}
+
+function renderMonitorsPage(root) {
+  const mons = appState.monitors || [];
+  if (mons.length <= 1) {
+    const note = document.createElement("div");
+    note.className = "notice-bar";
+    const left = document.createElement("div");
+    left.className = "notice-left";
+    const gl = document.createElement("span");
+    gl.className = "notice-glyph";
+    gl.textContent = "\uE7F4";
+    const txt = document.createElement("div");
+    const t = document.createElement("div");
+    t.className = "notice-title";
+    t.textContent = "Single display detected";
+    const d = document.createElement("div");
+    d.className = "notice-desc";
+    d.textContent = "Connect additional monitors to assign separate wallpapers per screen.";
+    txt.append(t, d);
+    left.append(gl, txt);
+    note.appendChild(left);
+    root.appendChild(note);
+  }
+
+  const list = document.createElement("div");
+  list.className = "rows-grid single";
+  const sharedSrc = resolveSurfaceSrc("desktop");
+
+  mons.forEach((m, idx) => {
+    const mapped = (appState.config.desktop.monitors && appState.config.desktop.monitors[m.device]) || "";
+    const effectiveSrc = mapped || sharedSrc;
+
+    const card = document.createElement("div");
+    card.className = "mon-card";
+
+    const left = document.createElement("div");
+    left.className = "mon-left";
+
+    const th = document.createElement("div");
+    th.className = "mon-thumb";
+    if (effectiveSrc) th.appendChild(makeVideoElement(effectiveSrc));
+
+    const txt = document.createElement("div");
+    txt.className = "row-text";
+    const nm = document.createElement("div");
+    nm.className = "row-name";
+    nm.textContent = `Display ${idx + 1} (${m.width}×${m.height})${m.primary ? " · Primary" : ""}`;
+    const ds = document.createElement("div");
+    ds.className = "row-desc";
+    ds.textContent = mapped ? `Custom: ${baseName(mapped)}` : "Using shared Desktop wallpaper";
+    if (mapped) ds.title = mapped;
+    txt.append(nm, ds);
+    left.append(th, txt);
+
+    const ctrls = document.createElement("div");
+    ctrls.className = "btn-group";
+    ctrls.append(
+      makeButton("Assign Video...", "accent sm", () => post({ type: "browseFile", target: "monitor", monitor: m.device })),
+      makeButton("Use Shared", "sm", () => post({ type: "clearMonitor", monitor: m.device }))
+    );
+
+    card.append(left, ctrls);
+    list.appendChild(card);
+  });
+
+  root.appendChild(list);
+
+  const monNote = document.createElement("div");
+  monNote.className = "row-desc";
+  monNote.style.margin = "6px 4px 2px";
+  monNote.textContent = "Per-monitor overrides take precedence over Virtual Desktop assignments.";
+  root.appendChild(monNote);
+
+  // Windows 11 Virtual Desktops
+  const vds = appState.virtualDesktops || [];
+  root.appendChild(sectionHeader("Windows Virtual Desktops"));
+  if (vds.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "row-desc";
+    empty.style.margin = "4px";
+    empty.textContent = "Create multiple desktops in Windows Task View (Win+Tab) to assign different wallpapers per workspace.";
+    root.appendChild(empty);
+  } else {
+    const vdList = document.createElement("div");
+    vdList.className = "rows-grid single";
+    const vdMap = appState.config.desktop.virtualDesktops || {};
+    vds.forEach(vd => {
+      const mapped = vdMap[vd.id] || "";
+      const effSrc = mapped || sharedSrc;
+      const card = document.createElement("div");
+      card.className = "mon-card";
+
+      const left = document.createElement("div");
+      left.className = "mon-left";
+      const th = document.createElement("div");
+      th.className = "mon-thumb";
+      if (effSrc) th.appendChild(makeVideoElement(effSrc));
+
+      const txt = document.createElement("div");
+      txt.className = "row-text";
+      const nm = document.createElement("div");
+      nm.className = "row-name";
+      nm.textContent = vd.name;
+      if (vd.active) {
+        const pill = document.createElement("span");
+        pill.className = "pill ok";
+        pill.textContent = "Active";
+        nm.appendChild(pill);
+      }
+      const ds = document.createElement("div");
+      ds.className = "row-desc";
+      ds.textContent = mapped ? `Custom: ${baseName(mapped)}` : "Using shared Desktop wallpaper";
+      if (mapped) ds.title = mapped;
+      txt.append(nm, ds);
+      left.append(th, txt);
+
+      const ctrls = document.createElement("div");
+      ctrls.className = "btn-group";
+      ctrls.append(
+        makeButton("Assign Video...", "accent sm", () => post({ type: "browseFile", target: "vdesktop", monitor: vd.id })),
+        makeButton("Use Shared", "sm", () => post({ type: "clearVirtualDesktop", vdesktop: vd.id }))
+      );
+      card.append(left, ctrls);
+      vdList.appendChild(card);
+    });
+    root.appendChild(vdList);
+  }
+}
+
+function renderPowerPage(root) {
+  const pr = powerRows();
+  root.appendChild(sectionHeader("App & window auto-pause"));
+  const g1 = document.createElement("div");
+  g1.className = "rows-grid";
+  pr.occlusion.forEach(r => g1.appendChild(r));
+  root.appendChild(g1);
+
+  root.appendChild(sectionHeader("Battery & laptop"));
+  const g2 = document.createElement("div");
+  g2.className = "rows-grid";
+  pr.battery.forEach(r => g2.appendChild(r));
+  root.appendChild(g2);
+
+  root.appendChild(sectionHeader("OLED burn-in protection"));
+  const g3 = document.createElement("div");
+  g3.className = "rows-grid";
+  pr.oled.forEach(r => g3.appendChild(r));
+  root.appendChild(g3);
+}
+
+function renderSystemPage(root) {
+  root.appendChild(sectionHeader("Windows service & engine"));
+  const g1 = document.createElement("div");
+  g1.className = "rows-grid";
+  systemRows().forEach(r => g1.appendChild(r));
+  root.appendChild(g1);
+
+  root.appendChild(sectionHeader("About Pryslo · v1.0.0 MIT"));
+  const g2 = document.createElement("div");
+  g2.className = "rows-grid single";
+  g2.append(
+    makeRow({
+      glyph: "\uE72E",
+      name: "Safe Lock Screen integration",
+      desc: "Targets LockApp.exe via documented XAML Visual Tree diagnostics without modifying LogonUI.exe or system files.",
+      full: true
+    }),
+    makeRow({
+      glyph: "\uE950",
+      name: "Zero-overhead background runtime",
+      desc: "Native C++20 engine using Direct3D 11 and DirectComposition. Closing this window frees all WebView2 memory.",
+      full: true
+    }),
+    makeRow({
+      glyph: "\uE8B7",
+      name: "Configuration file",
+      desc: "C:\\ProgramData\\Pryslo\\config.json",
+      full: true
+    })
+  );
+  root.appendChild(g2);
+}
+
+function renderLogsPage(root) {
+  const bar = document.createElement("div");
+  bar.style.display = "flex";
+  bar.style.justifyContent = "space-between";
+  bar.style.alignItems = "center";
+  bar.style.marginBottom = "10px";
+
+  const seg = makeSeg([
+    { label: "payload.log", val: "payload" },
+    { label: "desktop.log", val: "desktop" },
+    { label: "service.log", val: "service" }
+  ], activeLog, v => { activeLog = v; renderPage(); });
+
+  const logText = (appState.logs && appState.logs[activeLog]) || "(empty)";
+  const btns = document.createElement("div");
+  btns.className = "btn-group";
+  btns.append(
+    makeButton("Copy", "sm", () => {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(logText).then(() => showToast("Log copied to clipboard")).catch(() => showToast("Copy failed"));
+      }
+    }),
+    makeButton("Refresh", "sm", () => { post({ type: "getState" }); showToast("Logs refreshed"); })
+  );
+  bar.append(seg, btns);
+  root.appendChild(bar);
+
+  const pre = document.createElement("pre");
+  pre.className = "log-box";
+  pre.textContent = logText;
+  root.appendChild(pre);
+}
+
+function renderPage() {
+  if (!appState) return;
+  const root = document.getElementById("pageInner");
+  root.innerHTML = "";
+
+  // Global cross-tab search
+  if (searchQuery) {
+    const head = document.createElement("div");
+    head.className = "page-head";
+    const h = document.createElement("div");
+    h.className = "page-title";
+    h.textContent = "Search results";
+    head.appendChild(h);
+    root.appendChild(head);
+
+    const lockG = customizeRows("lock");
+    const deskG = customizeRows("desktop");
+    const powG = powerRows();
+    const all = [
+      ...lockG.visual, ...lockG.perf,
+      ...deskG.visual, ...deskG.perf, ...(deskG.effects || []),
+      ...powG.occlusion, ...powG.battery, ...powG.oled,
+      ...systemRows()
+    ];
+    const hits = all.filter(r => r.dataset.search.includes(searchQuery));
+    if (hits.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "row-desc";
+      empty.style.margin = "24px 4px";
+      empty.textContent = "No settings match your search.";
+      root.appendChild(empty);
+    } else {
+      const grid = document.createElement("div");
+      grid.className = "rows-grid";
+      hits.forEach(r => grid.appendChild(r));
+      root.appendChild(grid);
+    }
+    return;
+  }
+
+  // Page Header
+  const head = document.createElement("div");
+  head.className = "page-head";
+  const leftHead = document.createElement("div");
+  const titleEl = document.createElement("div");
+  titleEl.className = "page-title";
+  const tabObj = TABS.find(x => x.id === activeTab);
+  titleEl.textContent = tabObj ? tabObj.label : "Wallpapers";
+  leftHead.appendChild(titleEl);
+  head.appendChild(leftHead);
+
+  if (activeTab === "customize") {
+    head.appendChild(makeSeg([
+      { label: "Lock Screen", val: "lock" },
+      { label: "Desktop", val: "desktop" }
+    ], customizeTarget, v => { customizeTarget = v; renderPage(); }));
+  } else if (activeTab === "power") {
+    const { status } = appState;
+    const p = document.createElement("span");
+    p.className = "pill " + (status.batterySaver ? "warn" : (status.acPower ? "ok" : "accent"));
+    p.textContent = status.batterySaver ? "Battery Saver Active" : (status.acPower ? "On AC Power" : "On Battery");
+    head.appendChild(p);
+  }
+  root.appendChild(head);
+
+  if (activeTab === "wallpapers") renderWallpapersPage(root);
+  else if (activeTab === "customize") renderCustomizePage(root);
+  else if (activeTab === "library") renderLibraryPage(root);
+  else if (activeTab === "monitors") renderMonitorsPage(root);
+  else if (activeTab === "power") renderPowerPage(root);
+  else if (activeTab === "system") renderSystemPage(root);
+  else if (activeTab === "logs") renderLogsPage(root);
+}
+
+function updateFooter() {
+  if (!appState) return;
+  const { status } = appState;
+  document.getElementById("dotService").className = "stat-dot " + (status.serviceRunning ? "ok" : "");
+  document.getElementById("txtService").textContent = status.serviceRunning ? "Service: Running" : "Service: User mode";
+  document.getElementById("dotDesktop").className = "stat-dot " + (status.desktopPid ? "ok" : "bad");
+  document.getElementById("txtDesktop").textContent = status.desktopPid ? `Desktop: ${status.desktopMemMB.toFixed(1)} MB` : "Desktop: Stopped";
+}
+
+renderSidebar();
+
+if (bridge) {
+  bridge.addEventListener("message", ev => {
+    const msg = ev.data;
+    if (!msg) return;
+    if (msg.type === "state") {
+      appState = msg.payload;
+      updateFooter();
+      const activeEl = document.activeElement;
+      if (!activeEl || activeEl.tagName !== "INPUT") {
+        renderPage();
+      }
+    } else if (msg.type === "toast") {
+      showToast(msg.text || "Done");
+    } else if (msg.type === "winState") {
+      document.getElementById("titlebar").classList.toggle("inactive", !msg.active);
+      document.getElementById("btnWinMax").textContent = msg.maximized ? "\uE923" : "\uE922";
+    }
+  });
+  post({ type: "getState" });
+}
+</script>
+</body>
+</html>

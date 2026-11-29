@@ -1,0 +1,39 @@
+name: Build Pryslo (Win64 C++20)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build native binaries & Studio UI
+        shell: pwsh
+        run: .\build.ps1
+
+      - name: Smoke test CLI & outputs
+        shell: pwsh
+        run: |
+          $out = ".\build\x64\Release"
+          foreach ($f in @("Pryslo.exe", "Pryslo.UI.exe", "Pryslo.Desktop.exe", "Pryslo.Service.exe", "Pryslo.Payload.dll")) {
+            if (-not (Test-Path "$out\$f")) { throw "Missing artifact: $f" }
+          }
+          & "$out\Pryslo.exe" | Out-Host
+          & "$out\Pryslo.exe" --status | Out-Host
+
+      - name: Package portable release zip
+        shell: pwsh
+        run: .\scripts\package-release.ps1
+
+      - name: Upload Pryslo portable build
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pryslo-win64
+          path: dist/*.zip

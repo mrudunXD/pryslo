@@ -1,0 +1,31 @@
+#include <windows.h>
+#include "../common/ResourceIds.h"
+
+IDI_PRYSLO_ICON ICON "../../assets/pryslo.ico"
+1 RT_MANIFEST "../../assets/app.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 1,0,0,0
+ PRODUCTVERSION 1,0,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "Pryslo Open Source"
+            VALUE "FileDescription", "Pryslo Hardware-Accelerated Live Wallpaper"
+            VALUE "FileVersion", "1.0.0.0"
+            VALUE "ProductName", "Pryslo"
+            VALUE "ProductVersion", "1.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
