@@ -7,6 +7,8 @@
 #include <dxgi1_2.h>
 #include <d2d1_1.h>
 #include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
 #include <mfmediaengine.h>
 #include <shlwapi.h>
 #include <wincodec.h>
@@ -24,6 +26,18 @@
 #include <unordered_set>
 
 namespace PrysloUi {
+
+inline std::wstring HashVideoPath(const std::wstring& p)
+{
+    uint64_t h = 14695981039346656037ULL;
+    for (wchar_t c : p) {
+        h ^= static_cast<uint64_t>(towlower(c));
+        h *= 1099511628211ULL;
+    }
+    wchar_t buf[32]{};
+    swprintf_s(buf, L"%016llX", static_cast<unsigned long long>(h));
+    return buf;
+}
 
 class PreviewNotify final : public IMFMediaEngineNotify {
 public:
@@ -47,6 +61,184 @@ public:
     HRESULT STDMETHODCALLTYPE EventNotify(DWORD, DWORD_PTR, DWORD) override { return S_OK; }
 private:
     LONG m_ref;
+};
+
+// Background 384x216 H.264 preview proxy generator so continuous live previews use ~15 MB RAM instead of 400+ MB
+class PreviewProxyCache {
+public:
+    static constexpr UINT kMsgProxyReady = WM_APP + 203;
+    static constexpr UINT kProxyW = 384;
+    static constexpr UINT kProxyH = 216;
+
+    ~PreviewProxyCache() { Shutdown(); }
+
+    void Init(HWND hwnd)
+    {
+        m_hwnd = hwnd;
+        wchar_t localApp[MAX_PATH]{};
+        if (GetEnvironmentVariableW(L"LOCALAPPDATA", localApp, MAX_PATH) > 0) {
+            m_dir = std::wstring(localApp) + L"\\Pryslo\\previews";
+            CreateDirectoryW((std::wstring(localApp) + L"\\Pryslo").c_str(), nullptr);
+            CreateDirectoryW(m_dir.c_str(), nullptr);
+        }
+        m_running = true;
+        m_worker = std::thread([this]() { WorkerLoop(); });
+    }
+
+    // Returns cached 384x216 proxy path if ready, or empty while queued in background
+    std::wstring GetOrQueue(const std::wstring& videoPath)
+    {
+        if (videoPath.empty() || m_dir.empty()) return {};
+        std::wstring proxy = m_dir + L"\\" + HashVideoPath(videoPath) + L".mp4";
+        if (GetFileAttributesW(proxy.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return proxy;
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            if (m_failed.find(videoPath) != m_failed.end()) return videoPath; // Fallback to original
+            if (m_queued.find(videoPath) == m_queued.end()) {
+                m_queued.insert(videoPath);
+                m_queue.push_back(videoPath);
+                m_cv.notify_one();
+            }
+        }
+        return {};
+    }
+
+    void Shutdown()
+    {
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            m_running = false;
+        }
+        m_cv.notify_all();
+        if (m_worker.joinable()) m_worker.join();
+    }
+
+private:
+    bool TranscodeProxy(const std::wstring& srcPath, const std::wstring& dstMp4)
+    {
+        Microsoft::WRL::ComPtr<IMFAttributes> rAttr;
+        MFCreateAttributes(&rAttr, 1);
+        rAttr->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+
+        Microsoft::WRL::ComPtr<IMFSourceReader> reader;
+        if (FAILED(MFCreateSourceReaderFromURL(srcPath.c_str(), rAttr.Get(), &reader))) return false;
+
+        reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
+        reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+
+        Microsoft::WRL::ComPtr<IMFMediaType> rType;
+        MFCreateMediaType(&rType);
+        rType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        rType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+        MFSetAttributeSize(rType.Get(), MF_MT_FRAME_SIZE, kProxyW, kProxyH);
+        rType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        if (FAILED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, rType.Get()))) {
+            return false;
+        }
+
+        std::wstring tmpMp4 = dstMp4 + L".tmp.mp4";
+        DeleteFileW(tmpMp4.c_str());
+
+        Microsoft::WRL::ComPtr<IMFSinkWriter> writer;
+        if (FAILED(MFCreateSinkWriterFromURL(tmpMp4.c_str(), nullptr, nullptr, &writer))) return false;
+
+        Microsoft::WRL::ComPtr<IMFMediaType> outType;
+        MFCreateMediaType(&outType);
+        outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        outType->SetUINT32(MF_MT_AVG_BITRATE, 600000);
+        outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        MFSetAttributeSize(outType.Get(), MF_MT_FRAME_SIZE, kProxyW, kProxyH);
+        MFSetAttributeRatio(outType.Get(), MF_MT_FRAME_RATE, 24, 1);
+        MFSetAttributeRatio(outType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+
+        DWORD streamIdx = 0;
+        if (FAILED(writer->AddStream(outType.Get(), &streamIdx))) {
+            DeleteFileW(tmpMp4.c_str());
+            return false;
+        }
+
+        Microsoft::WRL::ComPtr<IMFMediaType> inType;
+        MFCreateMediaType(&inType);
+        inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+        inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        MFSetAttributeSize(inType.Get(), MF_MT_FRAME_SIZE, kProxyW, kProxyH);
+        MFSetAttributeRatio(inType.Get(), MF_MT_FRAME_RATE, 24, 1);
+        MFSetAttributeRatio(inType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+
+        if (FAILED(writer->SetInputMediaType(streamIdx, inType.Get(), nullptr)) ||
+            FAILED(writer->BeginWriting()))
+        {
+            DeleteFileW(tmpMp4.c_str());
+            return false;
+        }
+
+        // Cap preview proxy at 20 seconds so even long movies encode in ~1 second
+        constexpr LONGLONG kMaxDurationHns = 20LL * 10000000LL;
+        bool wroteAny = false;
+        while (true) {
+            {
+                std::lock_guard<std::mutex> lk(m_mtx);
+                if (!m_running) break;
+            }
+            DWORD flags = 0;
+            LONGLONG ts = 0;
+            Microsoft::WRL::ComPtr<IMFSample> sample;
+            if (FAILED(reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags, &ts, &sample))) break;
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
+            if (ts > kMaxDurationHns) break;
+            if (sample) {
+                if (SUCCEEDED(writer->WriteSample(streamIdx, sample.Get()))) wroteAny = true;
+            }
+        }
+
+        if (!wroteAny || FAILED(writer->Finalize())) {
+            DeleteFileW(tmpMp4.c_str());
+            return false;
+        }
+        if (!MoveFileExW(tmpMp4.c_str(), dstMp4.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            DeleteFileW(tmpMp4.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    void WorkerLoop()
+    {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        while (true) {
+            std::wstring vid;
+            {
+                std::unique_lock<std::mutex> lk(m_mtx);
+                m_cv.wait(lk, [&]() { return !m_running || !m_queue.empty(); });
+                if (!m_running) break;
+                vid = m_queue.front();
+                m_queue.pop_front();
+            }
+            std::wstring dst = m_dir + L"\\" + HashVideoPath(vid) + L".mp4";
+            if (GetFileAttributesW(dst.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                if (!TranscodeProxy(vid, dst)) {
+                    std::lock_guard<std::mutex> lk(m_mtx);
+                    m_failed.insert(vid);
+                }
+            }
+            if (m_hwnd) PostMessageW(m_hwnd, kMsgProxyReady, 0, 0);
+        }
+        CoUninitialize();
+    }
+
+    HWND m_hwnd = nullptr;
+    std::wstring m_dir;
+    std::mutex m_mtx;
+    std::condition_variable m_cv;
+    std::deque<std::wstring> m_queue;
+    std::unordered_set<std::wstring> m_queued;
+    std::unordered_set<std::wstring> m_failed;
+    std::thread m_worker;
+    bool m_running = false;
 };
 
 // Lightweight 384x216 GPU-backed IMFMediaEngine live preview player (~330 KB VRAM)
@@ -94,7 +286,7 @@ public:
         m_stretch = stretch.empty() ? L"fill" : stretch;
         m_speed = std::clamp(speed, 0.25, 4.0);
 
-        if (_wcsicmp(path.c_str(), m_path.c_str()) == 0) {
+        if (_wcsicmp(path.c_str(), m_path.c_str()) == 0 && (m_engine || path.empty())) {
             if (m_engine) m_engine->SetPlaybackRate(m_speed);
             return;
         }
@@ -139,8 +331,7 @@ public:
         }
         m_engine->SetSource(bstr);
         SysFreeString(bstr);
-        if (m_active) m_engine->Play();
-        else m_engine->Pause();
+        m_engine->Play();
     }
 
     void SetActive(bool active)
@@ -148,7 +339,6 @@ public:
         if (m_active == active) return;
         m_active = active;
         if (!active) {
-            // Release Media Foundation decoder & file stream buffers immediately when not previewing
             if (m_engine) {
                 m_engine->Shutdown();
                 m_engine.Reset();
@@ -185,7 +375,7 @@ public:
                     int px = (static_cast<int>(kWidth) - sw) / 2;
                     dstRect = { px, 0, px + sw, static_cast<LONG>(kHeight) };
                 }
-            } else { // fill
+            } else {
                 if (va > da) {
                     float kw = static_cast<float>(da / va);
                     float m = (1.0f - kw) * 0.5f;
@@ -305,18 +495,6 @@ public:
     }
 
 private:
-    static std::wstring HashPath(const std::wstring& p)
-    {
-        uint64_t h = 14695981039346656037ULL;
-        for (wchar_t c : p) {
-            h ^= static_cast<uint64_t>(towlower(c));
-            h *= 1099511628211ULL;
-        }
-        wchar_t buf[32]{};
-        swprintf_s(buf, L"%016llX.jpg", static_cast<unsigned long long>(h));
-        return buf;
-    }
-
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> DecodeJpegBitmap(const std::wstring& jpgPath)
     {
         Microsoft::WRL::ComPtr<IWICBitmapDecoder> dec;
@@ -352,7 +530,7 @@ private:
                 m_queue.pop_front();
             }
             if (m_thumbDir.empty()) continue;
-            std::wstring jpg = m_thumbDir + L"\\" + HashPath(vid);
+            std::wstring jpg = m_thumbDir + L"\\" + HashVideoPath(vid) + L".jpg";
             if (GetFileAttributesW(jpg.c_str()) == INVALID_FILE_ATTRIBUTES) {
                 Pryslo::ExtractVideoPosterFrame(vid.c_str(), jpg.c_str());
             }
