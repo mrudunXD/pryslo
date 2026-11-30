@@ -203,7 +203,8 @@ DWORD WINAPI BootMonitorThread(LPVOID /*param*/)
 
     // Immediately at OS boot (pre-login) attach to LockApp.exe as soon as Winlogon spawns it,
     // NEVER inject if the user session is already unlocked (LockApp is PLM-suspended while unlocked!).
-    for (int i = 0; i < 600; ++i) {
+    // Poll 50ms for the first 30s, then 250ms up to ~3 minutes for slower cold boots.
+    for (int i = 0; i < 1200; ++i) {
         if (WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0) return 0;
 
         bool isUnlocked = false;
@@ -249,7 +250,7 @@ DWORD WINAPI BootMonitorThread(LPVOID /*param*/)
         if (attachedLock && (launchedDesktop || !isUnlocked)) {
             break;
         }
-        Sleep(50);
+        Sleep(i < 600 ? 50 : 250);
     }
     return 0;
 }

@@ -8,9 +8,8 @@ $Root = $PSScriptRoot
 $GenDir = Join-Path $Root "src\generated"
 $OutDir = Join-Path $Root "build\x64\Release"
 $ObjDir = Join-Path $Root "build\obj"
-$DepsDir = Join-Path $Root ".deps\webview2"
 
-New-Item -ItemType Directory -Force -Path $GenDir, $OutDir, $ObjDir, $DepsDir | Out-Null
+New-Item -ItemType Directory -Force -Path $GenDir, $OutDir, $ObjDir | Out-Null
 
 # Locate latest Visual Studio vcvars64.bat dynamically (VS 2022 / 2025+ / Build Tools / GitHub Runners)
 $VcVars = $null
@@ -40,17 +39,6 @@ if (-not $LatestSdkBin) {
 }
 $CppWinRT = Join-Path $LatestSdkBin.FullName "x64\cppwinrt.exe"
 $RcExe    = Join-Path $LatestSdkBin.FullName "x64\rc.exe"
-
-# Ensure WebView2 native SDK package is cached
-if (-not (Test-Path "$DepsDir\build\native\include\WebView2.h")) {
-    Write-Host "[0/6] Downloading Microsoft.Web.WebView2 native SDK..."
-    $nupkg = Join-Path $DepsDir "Microsoft.Web.WebView2.zip"
-    Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2" -OutFile $nupkg -UseBasicParsing
-    Expand-Archive -Path $nupkg -DestinationPath $DepsDir -Force
-    Remove-Item $nupkg -Force
-}
-$Wv2Inc = Join-Path $DepsDir "build\native\include"
-$Wv2Lib = Join-Path $DepsDir "build\native\x64\WebView2LoaderStatic.lib"
 
 # Generate C++/WinRT headers if missing
 $WinMd = "C:\Windows\System32\WinMetadata"
@@ -85,8 +73,6 @@ call "$VcVars" >nul
 echo [Resources] Compiling Win32 icons, manifests, and embedded UI...
 "$RcExe" /nologo /I"$Root\src\common" /fo"$ObjDir\pryslo.res" "$Root\src\common\pryslo.rc"
 if errorlevel 1 exit /b 1
-"$RcExe" /nologo /I"$Root\src\common" /fo"$ObjDir\pryslo_ui.res" "$Root\src\Pryslo.UI\pryslo_ui.rc"
-if errorlevel 1 exit /b 1
 
 echo [2/6] Compiling Pryslo.Payload.dll...
 cl.exe /nologo /std:c++20 /O2 /EHsc /MT /DNOMINMAX /DUNICODE /D_UNICODE /Fo"$ObjDir\\" /I"$GenDir" /I"$Root\src\common" ^
@@ -117,13 +103,13 @@ cl.exe /nologo /std:c++20 /O2 /EHsc /MT /DNOMINMAX /DUNICODE /D_UNICODE /Fo"$Obj
     windowsapp.lib ole32.lib mfplat.lib mfreadwrite.lib mfuuid.lib windowscodecs.lib shell32.lib advapi32.lib user32.lib
 if errorlevel 1 exit /b 1
 
-echo [6/6] Compiling Pryslo.UI.exe (Studio)...
-cl.exe /nologo /std:c++20 /O2 /EHsc /MT /DNOMINMAX /DUNICODE /D_UNICODE /Fo"$ObjDir\\" /I"$GenDir" /I"$Root\src\common" /I"$Wv2Inc" ^
+echo [6/6] Compiling Pryslo.UI.exe (Native Direct2D Studio)...
+cl.exe /nologo /std:c++20 /O2 /EHsc /MT /DNOMINMAX /DUNICODE /D_UNICODE /Fo"$ObjDir\\" /I"$GenDir" /I"$Root\src\common" ^
     "$Root\src\Pryslo.UI\main.cpp" ^
     "$Root\src\common\PosterHelper.cpp" ^
-    "$ObjDir\pryslo_ui.res" ^
+    "$ObjDir\pryslo.res" ^
     /link /SUBSYSTEM:WINDOWS /OUT:"$OutDir\Pryslo.UI.exe" ^
-    "$Wv2Lib" windowsapp.lib dwmapi.lib gdi32.lib psapi.lib shell32.lib shlwapi.lib ole32.lib oleaut32.lib mfplat.lib mfreadwrite.lib mfuuid.lib windowscodecs.lib advapi32.lib user32.lib
+    windowsapp.lib d3d11.lib dxgi.lib dcomp.lib d2d1.lib dwrite.lib dwmapi.lib gdi32.lib psapi.lib shell32.lib shlwapi.lib ole32.lib oleaut32.lib mfplat.lib mf.lib mfreadwrite.lib mfuuid.lib windowscodecs.lib advapi32.lib user32.lib
 if errorlevel 1 exit /b 1
 "@
 

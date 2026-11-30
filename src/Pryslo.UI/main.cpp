@@ -1,950 +1,1723 @@
-#include "../common/Config.h"
-#include "../common/JsonConfig.h"
-#include "../common/PosterHelper.h"
+#include "PreviewMedia.h"
+#include "StudioState.h"
 #include "../common/ResourceIds.h"
-#include "../common/SecurityHelper.h"
-#include "../common/VideoPicker.h"
-#include "../common/WallpaperActions.h"
-#include "../common/VirtualDesktopHelper.h"
 
 #include <windows.h>
+#include <windowsx.h>
 #include <dwmapi.h>
-#include <psapi.h>
+#include <d3d11.h>
+#include <dxgi1_3.h>
+#include <dcomp.h>
+#include <d2d1_1.h>
+#include <dwrite.h>
 #include <shellapi.h>
-#include <shlobj.h>
-#include <shlwapi.h>
-#include <shobjidl.h>
-#include <wrl.h>
-#include <WebView2.h>
+#include <wrl/client.h>
 
 #include <algorithm>
-#include <atomic>
-#include <cstdint>
-#include <memory>
-#include <mutex>
-#include <sstream>
+#include <cmath>
+#include <cstdio>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
 
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "dcomp.lib")
+#pragma comment(lib, "d2d1.lib")
+#pragma comment(lib, "dwrite.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "gdi32.lib")
-#pragma comment(lib, "ole32.lib")
-#pragma comment(lib, "oleaut32.lib")
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "shlwapi.lib")
-#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
+#pragma comment(lib, "mfplat.lib")
+#pragma comment(lib, "mf.lib")
+#pragma comment(lib, "mfuuid.lib")
+#pragma comment(lib, "mfreadwrite.lib")
+#pragma comment(lib, "windowscodecs.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "user32.lib")
 
-using Microsoft::WRL::Callback;
 using Microsoft::WRL::ComPtr;
+using namespace PrysloUi;
 
 namespace {
 
-// Thread-safe read-only IStream slice for HTTP 206 byte-range video streaming in WebView2
-class SlicedStream final : public IStream {
-public:
-    SlicedStream(ComPtr<IStream> inner, ULONGLONG start, ULONGLONG length,
-                 std::shared_ptr<std::mutex> sharedMutex = std::make_shared<std::mutex>())
-        : m_ref(1), m_inner(std::move(inner)), m_mutex(std::move(sharedMutex)),
-          m_start(start), m_length(length), m_pos(0)
-    {
-    }
+constexpr UINT_PTR kTimerPreview = 1;
+constexpr UINT_PTR kTimerSave    = 2;
+constexpr UINT_PTR kTimerToast   = 3;
+constexpr UINT_PTR kTimerTrim    = 4;
+constexpr UINT     kMsgAsyncDone = WM_APP + 201;
 
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
-    {
+enum class TabId { Wallpapers, Customize, Library, Monitors, Power, System, Logs };
+enum class FocusField { None, Search, LibFilter, PauseApps, TrimStart, TrimEnd };
+
+struct HitZone {
+    int id = 0;
+    D2D1_RECT_F rect{};
+    bool isSlider = false;
+    bool isText = false;
+    std::function<void()> onClick;
+    std::function<void(float)> onDrag;
+};
+
+struct NavDef {
+    bool sep = false;
+    TabId id = TabId::Wallpapers;
+    const wchar_t* glyph = L"";
+    const wchar_t* label = L"";
+};
+
+const NavDef kNavDefs[] = {
+    { false, TabId::Wallpapers, L"\uEB9F", L"Wallpapers" },
+    { false, TabId::Customize,  L"\uE790", L"Customize" },
+    { false, TabId::Library,    L"\uE8B7", L"Library" },
+    { false, TabId::Monitors,   L"\uE7F4", L"Monitors" },
+    { false, TabId::Power,      L"\uE945", L"Power & Pause" },
+    { true,  TabId::Wallpapers, L"",       L"" },
+    { false, TabId::System,     L"\uE770", L"System" },
+    { false, TabId::Logs,       L"\uE9F9", L"Logs" }
+};
+
+class StudioApp;
+StudioApp* g_app = nullptr;
+
+// OLE IDropTarget for Lively-style 3-zone live drag-and-drop
+class StudioDropTarget final : public IDropTarget {
+public:
+    explicit StudioDropTarget(StudioApp* app) : m_ref(1), m_app(app) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_ISequentialStream || riid == IID_IStream) {
-            *ppv = static_cast<IStream*>(this);
+        if (riid == IID_IUnknown || riid == IID_IDropTarget) {
+            *ppv = static_cast<IDropTarget*>(this);
             AddRef();
             return S_OK;
         }
         *ppv = nullptr;
         return E_NOINTERFACE;
     }
-
-    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++m_ref); }
-    ULONG STDMETHODCALLTYPE Release() override
-    {
-        ULONG c = static_cast<ULONG>(--m_ref);
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&m_ref); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG c = InterlockedDecrement(&m_ref);
         if (c == 0) delete this;
         return c;
     }
-
-    HRESULT STDMETHODCALLTYPE Read(void* pv, ULONG cb, ULONG* pcbRead) override
-    {
-        std::lock_guard<std::mutex> lk(*m_mutex);
-        if (m_pos >= m_length) {
-            if (pcbRead) *pcbRead = 0;
-            return S_FALSE;
+    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* pDataObj, DWORD, POINTL pt, DWORD* pdwEffect) override;
+    HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL pt, DWORD* pdwEffect) override;
+    HRESULT STDMETHODCALLTYPE DragLeave() override;
+    HRESULT STDMETHODCALLTYPE Drop(IDataObject* pDataObj, DWORD, POINTL pt, DWORD* pdwEffect) override;
+private:
+    static bool ExtractDropPath(IDataObject* pDataObj, std::wstring& outPath) {
+        if (!pDataObj) return false;
+        FORMATETC fmt{ CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+        STGMEDIUM stg{};
+        if (FAILED(pDataObj->GetData(&fmt, &stg))) return false;
+        HDROP hDrop = static_cast<HDROP>(GlobalLock(stg.hGlobal));
+        bool ok = false;
+        if (hDrop) {
+            wchar_t buf[MAX_PATH]{};
+            if (DragQueryFileW(hDrop, 0, buf, ARRAYSIZE(buf)) > 0) {
+                outPath = buf;
+                ok = true;
+            }
+            GlobalUnlock(stg.hGlobal);
         }
-        LARGE_INTEGER abs{};
-        abs.QuadPart = static_cast<LONGLONG>(m_start + m_pos);
-        HRESULT seekHr = m_inner->Seek(abs, STREAM_SEEK_SET, nullptr);
-        if (FAILED(seekHr)) {
-            if (pcbRead) *pcbRead = 0;
-            return seekHr;
+        ReleaseStgMedium(&stg);
+        return ok;
+    }
+    LONG m_ref;
+    StudioApp* m_app;
+};
+
+class StudioApp {
+public:
+    bool Init(HINSTANCE hInst)
+    {
+        m_hInst = hInst;
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = WndProcStatic;
+        wc.hInstance = hInst;
+        wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_PRYSLO_ICON));
+        wc.hIconSm = wc.hIcon;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = Pryslo::kUiWndClass;
+        RegisterClassExW(&wc);
+
+        int sw = GetSystemMetrics(SM_CXSCREEN);
+        int sh = GetSystemMetrics(SM_CYSCREEN);
+        int w = std::min(1140, std::max(940, sw - 160));
+        int h = std::min(760, std::max(640, sh - 120));
+
+        m_hwnd = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP,
+            Pryslo::kUiWndClass,
+            L"Pryslo",
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            (sw - w) / 2, (sh - h) / 2, w, h,
+            nullptr, nullptr, hInst, this);
+        if (!m_hwnd) return false;
+
+        BOOL dark = TRUE;
+        DwmSetWindowAttribute(m_hwnd, 20, &dark, sizeof(dark)); // DWMWA_USE_IMMERSIVE_DARK_MODE
+        DWORD mica = 2; // DWMSBT_MAINWINDOW
+        DwmSetWindowAttribute(m_hwnd, 38, &mica, sizeof(mica)); // DWMWA_SYSTEMBACKDROP_TYPE
+        MARGINS m{ -1, -1, -1, -1 };
+        DwmExtendFrameIntoClientArea(m_hwnd, &m);
+
+        m_dpi = static_cast<float>(GetDpiForWindow(m_hwnd));
+        if (!InitGraphics()) return false;
+
+        m_state.Refresh(true);
+        m_thumbs.Init(m_hwnd, m_d2dCtx.Get());
+        m_lockPreview.Init(m_d3dDev.Get(), m_dxgiMgr.Get(), m_d2dCtx.Get());
+        m_deskPreview.Init(m_d3dDev.Get(), m_dxgiMgr.Get(), m_d2dCtx.Get());
+        SyncPreviews();
+
+        m_dropTarget.Attach(new StudioDropTarget(this));
+        RegisterDragDrop(m_hwnd, m_dropTarget.Get());
+
+        SetTimer(m_hwnd, kTimerPreview, 33, nullptr);
+        SetTimer(m_hwnd, kTimerTrim, 2000, nullptr);
+        ShowWindow(m_hwnd, SW_SHOW);
+        UpdateWindow(m_hwnd);
+        return true;
+    }
+
+    int Run()
+    {
+        MSG msg{};
+        while (GetMessageW(&msg, nullptr, 0, 0)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
-        ULONGLONG rem = m_length - m_pos;
-        ULONG toRead = static_cast<ULONG>(std::min<ULONGLONG>(cb, rem));
-        ULONG got = 0;
-        HRESULT hr = m_inner->Read(pv, toRead, &got);
-        m_pos += got;
-        if (pcbRead) *pcbRead = got;
-        return hr;
+        return static_cast<int>(msg.wParam);
     }
 
-    HRESULT STDMETHODCALLTYPE Write(const void*, ULONG, ULONG*) override { return STG_E_ACCESSDENIED; }
-
-    HRESULT STDMETHODCALLTYPE Seek(LARGE_INTEGER dlibMove, DWORD dwOrigin, ULARGE_INTEGER* plibNewPosition) override
+    void OnDragOverPt(POINTL pt, bool active, const std::wstring& path = L"")
     {
-        std::lock_guard<std::mutex> lk(*m_mutex);
-        LONGLONG next = static_cast<LONGLONG>(m_pos);
-        if (dwOrigin == STREAM_SEEK_SET) next = dlibMove.QuadPart;
-        else if (dwOrigin == STREAM_SEEK_CUR) next += dlibMove.QuadPart;
-        else if (dwOrigin == STREAM_SEEK_END) next = static_cast<LONGLONG>(m_length) + dlibMove.QuadPart;
-        else return STG_E_INVALIDFUNCTION;
-
-        if (next < 0) next = 0;
-        m_pos = static_cast<ULONGLONG>(next);
-        if (plibNewPosition) plibNewPosition->QuadPart = m_pos;
-        return S_OK;
-    }
-
-    HRESULT STDMETHODCALLTYPE SetSize(ULARGE_INTEGER) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE CopyTo(IStream*, ULARGE_INTEGER, ULARGE_INTEGER*, ULARGE_INTEGER*) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE Commit(DWORD) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE Revert() override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE LockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE UnlockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return E_NOTIMPL; }
-
-    HRESULT STDMETHODCALLTYPE Stat(STATSTG* pstatstg, DWORD /*grfStatFlag*/) override
-    {
-        if (!pstatstg) return E_POINTER;
-        ZeroMemory(pstatstg, sizeof(*pstatstg));
-        pstatstg->type = STGTY_STREAM;
-        pstatstg->cbSize.QuadPart = m_length;
-        return S_OK;
-    }
-
-    HRESULT STDMETHODCALLTYPE Clone(IStream** ppstm) override
-    {
-        if (!ppstm) return E_POINTER;
-        std::lock_guard<std::mutex> lk(*m_mutex);
-        auto* s = new SlicedStream(m_inner, m_start, m_length, m_mutex);
-        s->m_pos = m_pos;
-        *ppstm = s;
-        return S_OK;
+        if (!active) {
+            if (m_dragActive) {
+                m_dragActive = false;
+                Invalidate();
+            }
+            return;
+        }
+        m_dragActive = true;
+        POINT cl{ pt.x, pt.y };
+        ScreenToClient(m_hwnd, &cl);
+        float dx = cl.x * 96.0f / m_dpi;
+        float w = ClientDipW();
+        int nextZone = 1; // both
+        if (dx < w * 0.36f) nextZone = 0;      // lock
+        else if (dx > w * 0.64f) nextZone = 2; // desktop
+        if (m_dragZone != nextZone) m_dragZone = nextZone;
+        if (!path.empty()) {
+            m_dragActive = false;
+            const wchar_t* tgt = (m_dragZone == 0) ? L"lock" : (m_dragZone == 2 ? L"desktop" : L"both");
+            DWORD attrs = GetFileAttributesW(path.c_str());
+            bool isDir = (attrs != INVALID_FILE_ATTRIBUTES) && (attrs & FILE_ATTRIBUTE_DIRECTORY);
+            if (isDir || Pryslo::IsSupportedVideoExtension(path)) {
+                ShowToast(m_state.ApplyTarget(tgt, path));
+                SyncPreviews();
+            } else {
+                ShowToast(L"Drop a video (.mp4, .mkv, .webm) or folder.");
+            }
+        }
+        Invalidate();
     }
 
 private:
-    std::atomic<LONG> m_ref;
-    ComPtr<IStream> m_inner;
-    std::shared_ptr<std::mutex> m_mutex;
-    ULONGLONG m_start;
-    ULONGLONG m_length;
-    ULONGLONG m_pos;
-};
+    float ClientDipW() const { return static_cast<float>(m_pxW) * 96.0f / m_dpi; }
+    float ClientDipH() const { return static_cast<float>(m_pxH) * 96.0f / m_dpi; }
+    void Invalidate() { if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE); }
 
-HWND g_hwnd = nullptr;
-ComPtr<ICoreWebView2Environment> g_env;
-ComPtr<ICoreWebView2Controller> g_ctrl;
-ComPtr<ICoreWebView2> g_wv;
+    void ShowToast(const std::wstring& text)
+    {
+        if (text.empty()) return;
+        m_toastText = text;
+        m_toastVisible = true;
+        SetTimer(m_hwnd, kTimerToast, 2600, nullptr);
+        Invalidate();
+    }
 
-std::string LoadEmbeddedUiHtml()
-{
-    HRSRC hRes = FindResourceW(nullptr, MAKEINTRESOURCEW(IDR_UI_HTML), RT_RCDATA);
-    if (hRes) {
-        HGLOBAL hMem = LoadResource(nullptr, hRes);
-        if (hMem) {
-            DWORD sz = SizeofResource(nullptr, hRes);
-            const char* data = static_cast<const char*>(LockResource(hMem));
-            if (data && sz > 0) {
-                return std::string(data, sz);
+    void QueueSave(bool immediate)
+    {
+        if (immediate) {
+            KillTimer(m_hwnd, kTimerSave);
+            m_state.SaveAndNotify();
+            SyncPreviews();
+            Invalidate();
+        } else {
+            SetTimer(m_hwnd, kTimerSave, 170, nullptr);
+        }
+    }
+
+    void SyncPreviews()
+    {
+        bool showLock = (m_tab == TabId::Wallpapers) || (m_tab == TabId::Customize && m_customTarget == 0);
+        bool showDesk = (m_tab == TabId::Wallpapers) || (m_tab == TabId::Customize && m_customTarget == 1);
+        if (!m_searchQuery.empty()) { showLock = false; showDesk = false; }
+
+        m_lockPreview.SetActive(showLock && m_winActive);
+        m_deskPreview.SetActive(showDesk && m_winActive);
+        m_lockPreview.SetSource(m_state.lockPreviewPath, m_state.config.lock.stretch, m_state.config.lock.playbackSpeed);
+        m_deskPreview.SetSource(m_state.desktopPreviewPath, m_state.config.desktop.stretch, m_state.config.desktop.playbackSpeed);
+    }
+
+    bool InitGraphics()
+    {
+        RECT rc{};
+        GetClientRect(m_hwnd, &rc);
+        m_pxW = std::max(1L, rc.right - rc.left);
+        m_pxH = std::max(1L, rc.bottom - rc.top);
+
+        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        D3D_FEATURE_LEVEL lvls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+        D3D_FEATURE_LEVEL flOut{};
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+            lvls, ARRAYSIZE(lvls), D3D11_SDK_VERSION, &m_d3dDev, &flOut, &m_d3dCtx)))
+        {
+            if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                lvls, ARRAYSIZE(lvls), D3D11_SDK_VERSION, &m_d3dDev, &flOut, &m_d3dCtx)))
+                return false;
+        }
+        ComPtr<ID3D10Multithread> mt;
+        if (SUCCEEDED(m_d3dDev.As(&mt))) mt->SetMultithreadProtected(TRUE);
+
+        UINT token = 0;
+        if (SUCCEEDED(MFCreateDXGIDeviceManager(&token, &m_dxgiMgr))) {
+            m_dxgiMgr->ResetDevice(m_d3dDev.Get(), token);
+        }
+
+        ComPtr<IDXGIDevice> dxgiDev;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<IDXGIFactory2> factory;
+        if (FAILED(m_d3dDev.As(&dxgiDev)) || FAILED(dxgiDev->GetAdapter(&adapter)) ||
+            FAILED(adapter->GetParent(IID_PPV_ARGS(&factory)))) return false;
+
+        DXGI_SWAP_CHAIN_DESC1 sc{};
+        sc.Width = static_cast<UINT>(m_pxW);
+        sc.Height = static_cast<UINT>(m_pxH);
+        sc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        sc.SampleDesc.Count = 1;
+        sc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        sc.BufferCount = 2;
+        sc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        sc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+        if (FAILED(factory->CreateSwapChainForComposition(m_d3dDev.Get(), &sc, nullptr, &m_swapChain))) return false;
+
+        if (FAILED(DCompositionCreateDevice(dxgiDev.Get(), IID_PPV_ARGS(&m_dcomp)))) return false;
+        if (FAILED(m_dcomp->CreateTargetForHwnd(m_hwnd, TRUE, &m_dcompTarget))) return false;
+        if (FAILED(m_dcomp->CreateVisual(&m_dcompVisual))) return false;
+        m_dcompVisual->SetContent(m_swapChain.Get());
+        m_dcompTarget->SetRoot(m_dcompVisual.Get());
+        m_dcomp->Commit();
+
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, IID_PPV_ARGS(&m_d2dFactory)))) return false;
+        if (FAILED(m_d2dFactory->CreateDevice(dxgiDev.Get(), &m_d2dDev))) return false;
+        if (FAILED(m_d2dDev->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &m_d2dCtx))) return false;
+        m_d2dCtx->SetDpi(m_dpi, m_dpi);
+
+        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+            reinterpret_cast<IUnknown**>(m_dwrite.GetAddressOf())))) return false;
+
+        m_dwrite->CreateTextFormat(L"Segoe UI Variable Display", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 24.0f, L"en-US", &m_fTitle);
+        m_dwrite->CreateTextFormat(L"Segoe UI Variable Text", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.5f, L"en-US", &m_fSec);
+        m_dwrite->CreateTextFormat(L"Segoe UI Variable Text", nullptr, DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.0f, L"en-US", &m_fBody);
+        m_dwrite->CreateTextFormat(L"Segoe UI Variable Text", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.5f, L"en-US", &m_fSub);
+        m_dwrite->CreateTextFormat(L"Segoe Fluent Icons", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 15.0f, L"en-US", &m_fIcon);
+        m_dwrite->CreateTextFormat(L"Segoe Fluent Icons", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 10.0f, L"en-US", &m_fCap);
+        m_dwrite->CreateTextFormat(L"Cascadia Code", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.5f, L"en-US", &m_fMono);
+        m_dwrite->CreateTextFormat(L"Segoe UI Variable Display", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 22.0f, L"en-US", &m_fClock);
+
+        m_d2dCtx->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0), &m_br);
+        return BindSwapChainTarget();
+    }
+
+    bool BindSwapChainTarget()
+    {
+        m_targetBmp.Reset();
+        ComPtr<IDXGISurface> surf;
+        if (FAILED(m_swapChain->GetBuffer(0, IID_PPV_ARGS(&surf)))) return false;
+        D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            m_dpi, m_dpi);
+        return SUCCEEDED(m_d2dCtx->CreateBitmapFromDxgiSurface(surf.Get(), &bp, &m_targetBmp));
+    }
+
+    void ResizeSwapChain(int pxW, int pxH)
+    {
+        if (!m_swapChain || pxW <= 0 || pxH <= 0) return;
+        m_pxW = pxW;
+        m_pxH = pxH;
+        m_d2dCtx->SetTarget(nullptr);
+        m_targetBmp.Reset();
+        m_swapChain->ResizeBuffers(0, static_cast<UINT>(pxW), static_cast<UINT>(pxH), DXGI_FORMAT_UNKNOWN, 0);
+        BindSwapChainTarget();
+        Invalidate();
+    }
+
+    // D2D1 Drawing Primitives
+    D2D1_COLOR_F C(uint32_t rgb, float a = 1.0f) const {
+        return D2D1::ColorF(((rgb >> 16) & 0xFF) / 255.0f, ((rgb >> 8) & 0xFF) / 255.0f, (rgb & 0xFF) / 255.0f, a);
+    }
+    void FillRR(D2D1_RECT_F r, float rad, D2D1_COLOR_F col) {
+        m_br->SetColor(col);
+        m_d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), m_br.Get());
+    }
+    void StrokeRR(D2D1_RECT_F r, float rad, D2D1_COLOR_F col, float w = 1.0f) {
+        m_br->SetColor(col);
+        m_d2dCtx->DrawRoundedRectangle(D2D1::RoundedRect(r, rad, rad), m_br.Get(), w);
+    }
+    void DrawTxt(const std::wstring& s, IDWriteTextFormat* fmt, D2D1_RECT_F r, D2D1_COLOR_F col,
+        DWRITE_TEXT_ALIGNMENT ha = DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT va = DWRITE_PARAGRAPH_ALIGNMENT_CENTER, bool clip = true)
+    {
+        if (!fmt || s.empty()) return;
+        fmt->SetTextAlignment(ha);
+        fmt->SetParagraphAlignment(va);
+        DWRITE_TRIMMING tr{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+        ComPtr<IDWriteInlineObject> ell;
+        if (clip) {
+            m_dwrite->CreateEllipsisTrimmingSign(fmt, &ell);
+            fmt->SetTrimming(&tr, ell.Get());
+            fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        } else {
+            fmt->SetTrimming(&tr, nullptr);
+            fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        }
+        m_br->SetColor(col);
+        m_d2dCtx->DrawText(s.c_str(), static_cast<UINT32>(s.size()), fmt, r, m_br.Get(),
+            clip ? D2D1_DRAW_TEXT_OPTIONS_CLIP : D2D1_DRAW_TEXT_OPTIONS_NONE);
+    }
+
+    int AddHit(D2D1_RECT_F r, std::function<void()> onClick, bool isSlider = false, std::function<void(float)> onDrag = nullptr, bool isText = false)
+    {
+        int id = m_nextHitId++;
+        m_hits.push_back({ id, r, isSlider, isText, std::move(onClick), std::move(onDrag) });
+        return id;
+    }
+
+    bool DrawButton(D2D1_RECT_F r, const std::wstring& label, bool accent, bool danger, std::function<void()> onClick)
+    {
+        int id = AddHit(r, std::move(onClick));
+        bool hov = (m_hoverHit == id);
+        D2D1_COLOR_F bg = accent ? C(hov ? 0x2994FF : 0x0A84FF) : C(0xFFFFFF, hov ? 0.11f : 0.065f);
+        D2D1_COLOR_F bd = accent ? C(0x0A84FF) : C(0xFFFFFF, 0.09f);
+        D2D1_COLOR_F fg = danger ? C(0xFF8A80) : (accent ? C(0xFFFFFF) : C(0xFFFFFF, 0.94f));
+        FillRR(r, 5.0f, bg);
+        StrokeRR(r, 5.0f, bd);
+        DrawTxt(label, m_fBody.Get(), r, fg, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        return true;
+    }
+
+    void DrawSwitch(float x, float y, bool on, std::function<void(bool)> onChange)
+    {
+        D2D1_RECT_F r{ x, y, x + 40.0f, y + 20.0f };
+        AddHit(r, [on, fn = std::move(onChange)]() { fn(!on); });
+        FillRR(r, 10.0f, on ? C(0x0A84FF) : C(0xFFFFFF, 0.04f));
+        StrokeRR(r, 10.0f, on ? C(0x0A84FF) : C(0xFFFFFF, 0.56f));
+        float kx = on ? (x + 23.0f) : (x + 4.0f);
+        m_br->SetColor(on ? C(0xFFFFFF) : C(0xFFFFFF, 0.85f));
+        m_d2dCtx->FillEllipse(D2D1::Ellipse({ kx + 6.0f, y + 10.0f }, 6.0f, 6.0f), m_br.Get());
+    }
+
+    float DrawSeg(float rightX, float y, const std::vector<std::pair<std::wstring, int>>& opts, int cur, std::function<void(int)> onPick)
+    {
+        float pad = 2.0f, h = 26.0f;
+        std::vector<float> widths;
+        float totW = pad * 2.0f;
+        for (auto const& o : opts) {
+            float bw = std::max(44.0f, static_cast<float>(o.first.size()) * 7.2f + 16.0f);
+            widths.push_back(bw);
+            totW += bw + 2.0f;
+        }
+        totW -= 2.0f;
+        D2D1_RECT_F bg{ rightX - totW, y, rightX, y + h };
+        FillRR(bg, 5.0f, C(0xFFFFFF, 0.04f));
+        StrokeRR(bg, 5.0f, C(0xFFFFFF, 0.072f));
+        float cx = bg.left + pad;
+        for (size_t i = 0; i < opts.size(); ++i) {
+            D2D1_RECT_F br{ cx, y + pad, cx + widths[i], y + h - pad };
+            int val = opts[i].second;
+            int id = AddHit(br, [val, onPick]() { onPick(val); });
+            bool act = (val == cur);
+            bool hov = (m_hoverHit == id);
+            if (act) FillRR(br, 4.0f, C(0x0A84FF));
+            else if (hov) FillRR(br, 4.0f, C(0xFFFFFF, 0.06f));
+            DrawTxt(opts[i].first, m_fSub.Get(), br, act ? C(0xFFFFFF) : C(0xFFFFFF, hov ? 0.94f : 0.62f),
+                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            cx += widths[i] + 2.0f;
+        }
+        return totW;
+    }
+
+    void DrawSlider(D2D1_RECT_F r, float norm, const std::wstring& valText, std::function<void(float)> onDrag)
+    {
+        norm = std::clamp(norm, 0.0f, 1.0f);
+        D2D1_RECT_F trackHit{ r.left, r.top, r.right - 52.0f, r.bottom };
+        AddHit(trackHit, [trackHit, onDrag]() {}, true, [trackHit, onDrag](float mx) {
+            float n = std::clamp((mx - trackHit.left) / std::max(1.0f, trackHit.right - trackHit.left), 0.0f, 1.0f);
+            onDrag(n);
+        });
+        float cy = (r.top + r.bottom) * 0.5f;
+        float tw = trackHit.right - trackHit.left;
+        FillRR({ trackHit.left, cy - 2.0f, trackHit.right, cy + 2.0f }, 2.0f, C(0xFFFFFF, 0.16f));
+        FillRR({ trackHit.left, cy - 2.0f, trackHit.left + tw * norm, cy + 2.0f }, 2.0f, C(0x0A84FF));
+        float kx = trackHit.left + tw * norm;
+        m_br->SetColor(C(0x2B2B2E));
+        m_d2dCtx->FillEllipse(D2D1::Ellipse({ kx, cy }, 8.0f, 8.0f), m_br.Get());
+        m_br->SetColor(C(0xFFFFFF));
+        m_d2dCtx->FillEllipse(D2D1::Ellipse({ kx, cy }, 5.5f, 5.5f), m_br.Get());
+
+        DrawTxt(valText, m_fSub.Get(), { r.right - 48.0f, r.top, r.right, r.bottom }, C(0xFFFFFF, 0.78f),
+            DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+
+    void DrawTextBox(D2D1_RECT_F r, const std::wstring& val, const std::wstring& placeholder, FocusField fld, bool showSearchIcon = false)
+    {
+        bool focused = (m_focus == fld);
+        AddHit(r, [this, fld]() { m_focus = fld; Invalidate(); }, false, nullptr, true);
+        FillRR(r, 5.0f, C(0xFFFFFF, focused ? 0.075f : 0.05f));
+        StrokeRR(r, 5.0f, C(0xFFFFFF, 0.09f));
+        if (focused) {
+            FillRR({ r.left + 2.0f, r.bottom - 2.0f, r.right - 2.0f, r.bottom }, 1.0f, C(0x0A84FF));
+        }
+        D2D1_RECT_F tr{ r.left + 10.0f, r.top, r.right - (showSearchIcon ? 28.0f : 10.0f), r.bottom };
+        if (val.empty() && !focused) {
+            DrawTxt(placeholder, m_fSub.Get(), tr, C(0xFFFFFF, 0.45f));
+        } else {
+            DrawTxt(focused ? (val + L"|") : val, m_fSub.Get(), tr, C(0xFFFFFF, 0.94f));
+        }
+        if (showSearchIcon) {
+            if (!val.empty()) {
+                D2D1_RECT_F clr{ r.right - 26.0f, r.top, r.right - 2.0f, r.bottom };
+                AddHit(clr, [this, fld]() {
+                    if (fld == FocusField::Search) m_searchQuery.clear();
+                    else if (fld == FocusField::LibFilter) m_libFilter.clear();
+                    SyncPreviews();
+                    Invalidate();
+                });
+                DrawTxt(L"\uE711", m_fCap.Get(), clr, C(0xFFFFFF, 0.65f), DWRITE_TEXT_ALIGNMENT_CENTER);
+            } else {
+                DrawTxt(L"\uE721", m_fCap.Get(), { r.right - 26.0f, r.top, r.right - 4.0f, r.bottom },
+                    C(0xFFFFFF, 0.5f), DWRITE_TEXT_ALIGNMENT_CENTER);
             }
         }
     }
-    return "<html><body style='background:#0b0f19;color:#fff;font-family:sans-serif;padding:24px'>Missing IDR_UI_HTML resource.</body></html>";
-}
 
-std::wstring UrlDecodeUtf8(const std::wstring& in)
-{
-    std::string raw;
-    raw.reserve(in.size());
-    for (size_t i = 0; i < in.size(); ++i) {
-        if (in[i] == L'%' && i + 2 < in.size()) {
-            wchar_t hex[3] = { in[i + 1], in[i + 2], 0 };
-            raw.push_back(static_cast<char>(wcstoul(hex, nullptr, 16)));
-            i += 2;
-        } else if (in[i] == L'+') {
-            raw.push_back(' ');
-        } else if (in[i] < 0x80) {
-            raw.push_back(static_cast<char>(in[i]));
+    void DrawSurfaceThumbnail(D2D1_RECT_F r, ID2D1Bitmap1* bmp, double dimOpacity, bool isLock)
+    {
+        FillRR(r, 4.0f, C(0x09090C));
+        if (bmp) {
+            m_d2dCtx->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            m_d2dCtx->DrawBitmap(bmp, r, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            m_d2dCtx->PopAxisAlignedClip();
         } else {
-            raw += Pryslo::detail::WideToUtf8(std::wstring(1, in[i]));
+            DrawTxt(L"\uE8B2", m_fIcon.Get(), { r.left, r.top, r.right, r.bottom - 14.0f }, C(0xFFFFFF, 0.35f),
+                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            DrawTxt(L"No video selected", m_fSub.Get(), { r.left, r.top + 22.0f, r.right, r.bottom }, C(0xFFFFFF, 0.5f),
+                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
-    }
-    return Pryslo::detail::Utf8ToWide(raw);
-}
-
-std::wstring ReadLogTail(const wchar_t* path, size_t maxBytes = 8192)
-{
-    HANDLE hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) return L"(no log file yet)";
-
-    LARGE_INTEGER sz{};
-    GetFileSizeEx(hFile, &sz);
-    if (sz.QuadPart <= 0) {
-        CloseHandle(hFile);
-        return L"(empty)";
-    }
-
-    LONGLONG offset = (sz.QuadPart > static_cast<LONGLONG>(maxBytes)) ? (sz.QuadPart - maxBytes) : 0;
-    if (offset > 0) {
-        LARGE_INTEGER li{};
-        li.QuadPart = offset;
-        SetFilePointerEx(hFile, li, nullptr, FILE_BEGIN);
-    }
-
-    DWORD toRead = static_cast<DWORD>(sz.QuadPart - offset);
-    std::string buf(toRead, '\0');
-    DWORD got = 0;
-    ReadFile(hFile, buf.data(), toRead, &got, nullptr);
-    buf.resize(got);
-    CloseHandle(hFile);
-
-    if (offset > 0) {
-        size_t nl = buf.find('\n');
-        if (nl != std::string::npos) buf = buf.substr(nl + 1);
-    }
-    return Pryslo::detail::Utf8ToWide(buf);
-}
-
-std::wstring FirstFolderPreview(const Pryslo::SurfaceSettings& s)
-{
-    if (s.sourceMode == L"folder" && !s.folderPath.empty()) {
-        auto vids = Pryslo::EnumerateFolderVideos(s.folderPath);
-        if (!vids.empty()) return vids[0];
-    }
-    return s.videoPath;
-}
-
-double GetProcessWorkingSetMB(DWORD pid)
-{
-    if (pid == 0) return 0.0;
-    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pid);
-    if (!hProc) return 0.0;
-    PROCESS_MEMORY_COUNTERS pmc{};
-    double mb = 0.0;
-    if (GetProcessMemoryInfo(hProc, &pmc, sizeof(pmc))) {
-        mb = static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
-    }
-    CloseHandle(hProc);
-    return mb;
-}
-
-std::vector<std::wstring> DiscoverLibraryVideos(const Pryslo::PrysloConfig& cfg)
-{
-    std::vector<std::wstring> results;
-    auto addUnique = [&](const std::wstring& p) {
-        if (p.empty() || GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) return;
-        for (auto const& ex : results) {
-            if (_wcsicmp(ex.c_str(), p.c_str()) == 0) return;
+        if (dimOpacity > 0.005) {
+            FillRR(r, 4.0f, C(0x000000, static_cast<float>(std::clamp(dimOpacity, 0.0, 0.9))));
         }
-        results.push_back(p);
+        if (isLock) {
+            SYSTEMTIME st{};
+            GetLocalTime(&st);
+            wchar_t clk[16]{};
+            swprintf_s(clk, L"%02u:%02u", st.wHour, st.wMinute);
+            DrawTxt(clk, m_fClock.Get(), { r.left, r.top + 10.0f, r.right, r.top + 42.0f }, C(0xFFFFFF, 0.95f),
+                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        } else {
+            D2D1_RECT_F tb{ r.left, r.bottom - 11.0f, r.right, r.bottom };
+            FillRR(tb, 0.0f, C(0x101012, 0.78f));
+        }
+        StrokeRR(r, 4.0f, C(0xFFFFFF, 0.1f));
+    }
+
+    // Setting Row Builder
+    struct RowSpec {
+        const wchar_t* glyph = L"\uE713";
+        std::wstring name;
+        std::wstring desc;
+        std::wstring category;
+        std::wstring tags;
+        bool full = false;
+        bool disabled = false;
+        std::function<void(D2D1_RECT_F)> drawRight;
+        std::function<void(D2D1_RECT_F)> drawBottom;
+        float extraH = 0.0f;
     };
 
-    PWSTR vidDir = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Videos, 0, nullptr, &vidDir)) && vidDir) {
-        for (auto const& v : Pryslo::EnumerateFolderVideos(vidDir)) addUnique(v);
-        CoTaskMemFree(vidDir);
-    }
-    for (auto const& v : Pryslo::EnumerateFolderVideos(Pryslo::kDataDir)) {
-        if (_wcsicmp(v.c_str(), Pryslo::kLockVideoPath) == 0 ||
-            _wcsicmp(v.c_str(), Pryslo::kDesktopVideoPath) == 0)
-        {
-            continue;
+    float DrawRowCard(D2D1_RECT_F r, const RowSpec& spec)
+    {
+        int id = AddHit(r, nullptr);
+        bool hov = (!spec.disabled && m_hoverHit == id);
+        FillRR(r, 6.0f, C(0xFFFFFF, hov ? 0.078f : 0.048f));
+        StrokeRR(r, 6.0f, C(0xFFFFFF, 0.072f));
+        float alpha = spec.disabled ? 0.45f : 1.0f;
+
+        DrawTxt(spec.glyph, m_fIcon.Get(), { r.left + 10.0f, r.top + 12.0f, r.left + 40.0f, r.top + 44.0f },
+            C(0xFFFFFF, 0.78f * alpha), DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        float textRight = spec.drawRight ? (r.right - 220.0f) : (r.right - 14.0f);
+        std::wstring title = spec.name;
+        if (!m_searchQuery.empty() && !spec.category.empty()) title += L"  [" + spec.category + L"]";
+        DrawTxt(title, m_fBody.Get(), { r.left + 44.0f, r.top + 9.0f, textRight, r.top + 28.0f }, C(0xFFFFFF, 0.94f * alpha));
+        DrawTxt(spec.desc, m_fSub.Get(), { r.left + 44.0f, r.top + 29.0f, textRight, r.top + 48.0f }, C(0xFFFFFF, 0.56f * alpha));
+
+        if (spec.drawRight && !spec.disabled) {
+            spec.drawRight({ r.right - 216.0f, r.top + 10.0f, r.right - 12.0f, r.top + 46.0f });
         }
-        addUnique(v);
+        if (spec.drawBottom && !spec.disabled) {
+            spec.drawBottom({ r.left + 46.0f, r.top + 52.0f, r.right - 14.0f, r.bottom - 8.0f });
+        }
+        return r.bottom - r.top;
     }
-    if (!cfg.lock.folderPath.empty()) {
-        for (auto const& v : Pryslo::EnumerateFolderVideos(cfg.lock.folderPath)) addUnique(v);
-    }
-    if (!cfg.desktop.folderPath.empty()) {
-        for (auto const& v : Pryslo::EnumerateFolderVideos(cfg.desktop.folderPath)) addUnique(v);
-    }
-    addUnique(cfg.lock.videoPath);
-    addUnique(cfg.desktop.videoPath);
-    return results;
-}
 
-std::string BuildStatePayloadJson()
-{
-    auto cfg = Pryslo::LoadConfig();
-    DWORD lockPid = Pryslo::FindProcessIdByName(L"LockApp.exe");
-    bool lockAttached = (lockPid != 0) && Pryslo::IsModuleLoadedInProcess(lockPid, Pryslo::kPayloadDllName);
-    DWORD deskPid = Pryslo::FindProcessIdByName(Pryslo::kDesktopExeName);
-    double deskMb = GetProcessWorkingSetMB(deskPid);
-
-    bool svcRunning = false;
-    std::wstring svcState = L"Not Installed";
-    if (SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)) {
-        if (SC_HANDLE hSvc = OpenServiceW(hScm, Pryslo::kServiceName, SERVICE_QUERY_STATUS)) {
-            SERVICE_STATUS ss{};
-            if (QueryServiceStatus(hSvc, &ss)) {
-                svcRunning = (ss.dwCurrentState == SERVICE_RUNNING);
-                svcState = svcRunning ? L"Running (Boot Auto-Start)" : L"Installed (Stopped)";
+    float DrawRowsGrid(float x, float y, float w, const std::vector<RowSpec>& rows, bool singleCol = false)
+    {
+        float gap = 4.0f;
+        float colW = (singleCol || w < 580.0f) ? w : (w - gap) * 0.5f;
+        bool twoCol = !singleCol && (w >= 580.0f);
+        float cy = y;
+        size_t i = 0;
+        while (i < rows.size()) {
+            const auto& a = rows[i];
+            if (a.full || !twoCol) {
+                float h = 58.0f + a.extraH;
+                DrawRowCard({ x, cy, x + w, cy + h }, a);
+                cy += h + gap;
+                ++i;
+            } else if (i + 1 < rows.size() && !rows[i + 1].full) {
+                const auto& b = rows[i + 1];
+                float h = std::max(58.0f + a.extraH, 58.0f + b.extraH);
+                DrawRowCard({ x, cy, x + colW, cy + h }, a);
+                DrawRowCard({ x + colW + gap, cy, x + w, cy + h }, b);
+                cy += h + gap;
+                i += 2;
+            } else {
+                float h = 58.0f + a.extraH;
+                DrawRowCard({ x, cy, x + colW, cy + h }, a);
+                cy += h + gap;
+                ++i;
             }
-            CloseServiceHandle(hSvc);
         }
-        CloseServiceHandle(hScm);
+        return cy - y;
     }
 
-    SYSTEM_POWER_STATUS sps{};
-    GetSystemPowerStatus(&sps);
+    std::vector<RowSpec> BuildCustomizeRows(bool isDesk)
+    {
+        auto& s = isDesk ? m_state.config.desktop : m_state.config.lock;
+        std::wstring cat = isDesk ? L"Desktop" : L"Lock Screen";
+        bool isFolder = (s.sourceMode == L"folder");
+        std::vector<RowSpec> rows;
 
-    struct MonRow { std::wstring dev; long w; long h; bool primary; };
-    std::vector<MonRow> mons;
-    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hMon, HDC, LPRECT, LPARAM lp) -> BOOL {
-        MONITORINFOEXW mi{};
-        mi.cbSize = sizeof(mi);
-        if (GetMonitorInfoW(hMon, &mi)) {
-            auto* list = reinterpret_cast<std::vector<MonRow>*>(lp);
-            list->push_back({
-                mi.szDevice,
-                mi.rcMonitor.right - mi.rcMonitor.left,
-                mi.rcMonitor.bottom - mi.rcMonitor.top,
-                (mi.dwFlags & MONITORINFOF_PRIMARY) != 0
+        rows.push_back({ L"\uE799", L"Scaling mode", L"How video proportions fit your screen", cat, L"scale fill fit stretch", false, false,
+            [this, &s](D2D1_RECT_F rr) {
+                int cur = (s.stretch == L"fit") ? 1 : (s.stretch == L"stretch" ? 2 : 0);
+                DrawSeg(rr.right, rr.top + 5.0f, {{L"Fill",0},{L"Fit",1},{L"Stretch",2}}, cur, [this, &s](int v) {
+                    s.stretch = (v == 1) ? L"fit" : (v == 2 ? L"stretch" : L"fill");
+                    QueueSave(true);
+                });
+            }
+        });
+
+        rows.push_back({ L"\uE706", L"Background dimming", isDesk ? L"Darken behind desktop icons" : L"Darken behind lock clock & widgets", cat, L"dim brightness opacity dark", false, false,
+            nullptr,
+            [this, &s](D2D1_RECT_F br) {
+                wchar_t buf[16]{};
+                swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(s.dimOpacity * 100.0)));
+                DrawSlider(br, static_cast<float>(s.dimOpacity / 0.8), buf, [this, &s](float n) {
+                    s.dimOpacity = std::round(n * 80.0) / 100.0;
+                    QueueSave(false);
+                });
+            }, 30.0f
+        });
+
+        rows.push_back({ L"\uEC57", L"Playback speed", L"Slow down or speed up video tempo", cat, L"speed tempo rate", false, false,
+            nullptr,
+            [this, &s](D2D1_RECT_F br) {
+                wchar_t buf[16]{};
+                swprintf_s(buf, L"%.2fx", s.playbackSpeed);
+                DrawSlider(br, static_cast<float>((s.playbackSpeed - 0.25) / 1.75), buf, [this, &s](float n) {
+                    s.playbackSpeed = std::round((0.25 + n * 1.75) * 20.0) / 20.0;
+                    QueueSave(false);
+                });
+            }, 30.0f
+        });
+
+        rows.push_back({ L"\uE767", L"Play audio", L"Unmute video audio track (muted by default)", cat, L"sound mute audio volume", false, false,
+            [this, &s](D2D1_RECT_F rr) {
+                DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, !s.muted, [this, &s](bool on) {
+                    s.muted = !on;
+                    if (on && s.volume <= 0.01) s.volume = 0.5;
+                    QueueSave(true);
+                });
+            },
+            !s.muted ? std::function<void(D2D1_RECT_F)>([this, &s](D2D1_RECT_F br) {
+                wchar_t buf[16]{};
+                swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(s.volume * 100.0)));
+                DrawSlider(br, static_cast<float>(s.volume), buf, [this, &s](float n) {
+                    s.volume = n;
+                    QueueSave(false);
+                });
+            }) : nullptr,
+            !s.muted ? 30.0f : 0.0f
+        });
+
+        rows.push_back({ L"\uE9D9", L"Frame rate cap", isDesk ? L"Limit GPU frame pacing" : L"Native uses zero-copy compositor", cat, L"fps frame rate 30 60 24 native", false, false,
+            [this, &s](D2D1_RECT_F rr) {
+                DrawSeg(rr.right, rr.top + 5.0f, {{L"Native",0},{L"60",60},{L"30",30},{L"24",24}}, s.fpsCap, [this, &s](int v) {
+                    s.fpsCap = v; QueueSave(true);
+                });
+            }
+        });
+
+        rows.push_back({ L"\uE8B1", L"Playlist order", isFolder ? L"Folder rotation order" : L"Available when source is a folder", cat, L"folder playlist shuffle sequential", false, !isFolder,
+            [this, &s](D2D1_RECT_F rr) {
+                int cur = (s.playlistOrder == L"shuffle") ? 1 : (s.playlistOrder == L"fixed" ? 2 : 0);
+                DrawSeg(rr.right, rr.top + 5.0f, {{L"Seq",0},{L"Shuffle",1},{L"Fixed",2}}, cur, [this, &s](int v) {
+                    s.playlistOrder = (v == 1) ? L"shuffle" : (v == 2 ? L"fixed" : L"sequential");
+                    QueueSave(true);
+                });
+            }
+        });
+
+        rows.push_back({ L"\uE823", L"Playlist rotation timer", isFolder ? L"Auto-switch folder videos" : L"Available when source is a folder", cat, L"playlist timer interval rotate", false, !isFolder,
+            [this, &s](D2D1_RECT_F rr) {
+                DrawSeg(rr.right, rr.top + 5.0f, {{L"End",0},{L"1m",60},{L"5m",300},{L"15m",900}}, s.playlistIntervalSec, [this, &s](int v) {
+                    s.playlistIntervalSec = v; QueueSave(true);
+                });
+            }
+        });
+
+        rows.push_back({ L"\uE8C6", L"Loop trim points (sec)", L"Start to End seconds (0 = full video)", cat, L"trim loop cut start end", false, false,
+            [this, &s](D2D1_RECT_F rr) {
+                DrawTextBox({ rr.right - 200.0f, rr.top + 4.0f, rr.right - 134.0f, rr.top + 32.0f }, m_trimStartStr, L"Start", FocusField::TrimStart);
+                DrawTextBox({ rr.right - 126.0f, rr.top + 4.0f, rr.right - 60.0f, rr.top + 32.0f }, m_trimEndStr, L"End", FocusField::TrimEnd);
+                DrawButton({ rr.right - 54.0f, rr.top + 4.0f, rr.right, rr.top + 32.0f }, L"Reset", false, false, [this, &s]() {
+                    s.trimStartSec = 0.0; s.trimEndSec = 0.0;
+                    m_trimStartStr = L"0"; m_trimEndStr = L"0";
+                    QueueSave(true);
+                });
+            }
+        });
+
+        if (isDesk) {
+            auto& ex = m_state.config.desktopExtra;
+            rows.push_back({ L"\uE950", L"Hardware video decode", L"Use GPU NVDEC / QuickSync / VCN", cat, L"gpu hardware decode", false, false,
+                [this, &s](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, s.hardwareDecode, [this, &s](bool on) { s.hardwareDecode = on; QueueSave(true); }); }
+            });
+            rows.push_back({ L"\uE895", L"Smooth loop fade", L"Dip-to-black crossfade across loop boundary", cat, L"loop fade crossfade seamless", false, false,
+                [this, &s](D2D1_RECT_F rr) {
+                    int cur = static_cast<int>(std::lround(s.loopFadeSec * 10.0));
+                    DrawSeg(rr.right, rr.top + 5.0f, {{L"Off",0},{L"0.4s",4},{L"0.8s",8},{L"1.2s",12}}, cur, [this, &s](int v) {
+                        s.loopFadeSec = v / 10.0; QueueSave(true);
+                    });
+                }
+            });
+            rows.push_back({ L"\uE74F", L"Auto-mute on other audio", L"Mute while Spotify, browser, or Discord plays", cat, L"mute duck audio spotify", false, s.muted,
+                [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.autoMuteOnOtherAudio, [this, &ex](bool on) { ex.autoMuteOnOtherAudio = on; QueueSave(true); }); }
+            });
+            rows.push_back({ L"\uE8B0", L"Cursor 2.5D parallax", L"GPU depth shift following mouse cursor", cat, L"mouse cursor parallax depth", false, false,
+                nullptr,
+                [this, &ex](D2D1_RECT_F br) {
+                    int pct = static_cast<int>(std::lround(ex.parallaxStrength * 100.0));
+                    wchar_t buf[16]{};
+                    if (pct == 0) wcscpy_s(buf, L"Off"); else swprintf_s(buf, L"%d%%", pct);
+                    DrawSlider(br, static_cast<float>(ex.parallaxStrength), buf, [this, &ex](float n) {
+                        ex.parallaxStrength = std::round(n * 20.0) / 20.0;
+                        QueueSave(false);
+                    });
+                }, 30.0f
+            });
+            rows.push_back({ L"\uE8D6", L"Audio spectrum visualizer", L"WASAPI loopback bars reacting to system audio", cat, L"audio visualizer spectrum wasapi", false, false,
+                [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.visualizerEnabled, [this, &ex](bool on) { ex.visualizerEnabled = on; QueueSave(true); }); },
+                ex.visualizerEnabled ? std::function<void(D2D1_RECT_F)>([this, &ex](D2D1_RECT_F br) {
+                    wchar_t buf[16]{};
+                    swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(ex.visualizerOpacity * 100.0)));
+                    DrawSlider(br, static_cast<float>((ex.visualizerOpacity - 0.1) / 0.9), buf, [this, &ex](float n) {
+                        ex.visualizerOpacity = 0.1 + n * 0.9;
+                        QueueSave(false);
+                    });
+                }) : nullptr,
+                ex.visualizerEnabled ? 30.0f : 0.0f
+            });
+            rows.push_back({ L"\uE9D2", L"Desktop HUD widget", L"Native Direct2D Clock, Date & Stats pill", cat, L"widget hud clock date cpu ram", false, false,
+                [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.widgetEnabled, [this, &ex](bool on) { ex.widgetEnabled = on; QueueSave(true); }); }
+            });
+            rows.push_back({ L"\uE950", L"Widget CPU & RAM stats", L"Show processor & memory % inside HUD", cat, L"widget cpu ram stats", false, !ex.widgetEnabled,
+                [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.widgetShowStats, [this, &ex](bool on) { ex.widgetShowStats = on; QueueSave(true); }); }
             });
         }
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(&mons));
-
-    auto lib = DiscoverLibraryVideos(cfg);
-    std::wstring lockPreview = FirstFolderPreview(cfg.lock);
-    std::wstring deskPreview = FirstFolderPreview(cfg.desktop);
-
-    using Pryslo::detail::EscapeJson;
-    std::ostringstream os;
-    os << "{\"type\":\"state\",\"payload\":{";
-
-    // config object
-    os << "\"config\":{";
-    os << "\"lock\":{";
-    Pryslo::detail::WriteSurfaceJson(os, cfg.lock, nullptr);
-    os << ",\"previewPath\":\"" << EscapeJson(lockPreview) << "\"},";
-
-    os << "\"desktop\":{";
-    Pryslo::detail::WriteSurfaceJson(os, cfg.desktop, &cfg.desktopExtra);
-    os << ",\"previewPath\":\"" << EscapeJson(deskPreview) << "\"},";
-
-    os << "\"power\":{"
-       << "\"pauseOnBatterySaver\":" << (cfg.power.pauseOnBatterySaver ? "true" : "false") << ","
-       << "\"pauseOnBattery\":" << (cfg.power.pauseOnBattery ? "true" : "false") << ","
-       << "\"batteryFpsCap\":" << cfg.power.batteryFpsCap << ","
-       << "\"pauseOnDisplayOff\":" << (cfg.power.pauseOnDisplayOff ? "true" : "false")
-       << "}},";
-
-    // status object
-    os << "\"status\":{"
-       << "\"serviceRunning\":" << (svcRunning ? "true" : "false") << ","
-       << "\"serviceState\":\"" << EscapeJson(svcState) << "\","
-       << "\"lockPid\":" << lockPid << ","
-       << "\"lockAttached\":" << (lockAttached ? "true" : "false") << ","
-       << "\"desktopPid\":" << deskPid << ","
-       << "\"desktopMemMB\":" << deskMb << ","
-       << "\"acPower\":" << (sps.ACLineStatus == 1 ? "true" : "false") << ","
-       << "\"batterySaver\":" << (sps.SystemStatusFlag == 1 ? "true" : "false")
-       << "},";
-
-    // monitors array
-    os << "\"monitors\":[";
-    for (size_t i = 0; i < mons.size(); ++i) {
-        if (i) os << ",";
-        os << "{\"device\":\"" << EscapeJson(mons[i].dev) << "\","
-           << "\"width\":" << mons[i].w << ","
-           << "\"height\":" << mons[i].h << ","
-           << "\"primary\":" << (mons[i].primary ? "true" : "false") << "}";
-    }
-    os << "],";
-
-    // virtualDesktops array
-    auto vds = Pryslo::EnumerateVirtualDesktops();
-    os << "\"virtualDesktops\":[";
-    for (size_t i = 0; i < vds.size(); ++i) {
-        if (i) os << ",";
-        os << "{\"id\":\"" << EscapeJson(vds[i].id) << "\","
-           << "\"name\":\"" << EscapeJson(vds[i].name) << "\","
-           << "\"active\":" << (vds[i].active ? "true" : "false") << "}";
-    }
-    os << "],";
-
-    // library array
-    os << "\"library\":[";
-    for (size_t i = 0; i < lib.size(); ++i) {
-        if (i) os << ",";
-        const wchar_t* namePart = PathFindFileNameW(lib[i].c_str());
-        os << "{\"name\":\"" << EscapeJson(namePart ? namePart : lib[i]) << "\","
-           << "\"path\":\"" << EscapeJson(lib[i]) << "\"}";
-    }
-    os << "],";
-
-    // logs
-    os << "\"logs\":{"
-       << "\"payload\":\"" << EscapeJson(ReadLogTail(Pryslo::kPayloadLogPath)) << "\","
-       << "\"desktop\":\"" << EscapeJson(ReadLogTail(Pryslo::kDesktopLogPath)) << "\","
-       << "\"service\":\"" << EscapeJson(ReadLogTail(Pryslo::kServiceLogPath)) << "\""
-       << "}";
-
-    os << "}}";
-    return os.str();
-}
-
-void SendStateToUi()
-{
-    if (!g_wv) return;
-    std::wstring wjson = Pryslo::detail::Utf8ToWide(BuildStatePayloadJson());
-    g_wv->PostWebMessageAsJson(wjson.c_str());
-}
-
-void SendToastToUi(const std::wstring& text)
-{
-    if (!g_wv) return;
-    std::string j = "{\"type\":\"toast\",\"text\":\"" + Pryslo::detail::EscapeJson(text) + "\"}";
-    std::wstring w = Pryslo::detail::Utf8ToWide(j);
-    g_wv->PostWebMessageAsJson(w.c_str());
-}
-
-std::wstring ShowOpenDialog(bool folderMode)
-{
-    ComPtr<IFileOpenDialog> dlg;
-    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) {
-        return {};
+        return rows;
     }
 
-    DWORD opts = 0;
-    dlg->GetOptions(&opts);
-    opts |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
-    if (folderMode) {
-        opts |= FOS_PICKFOLDERS;
-        dlg->SetTitle(L"Select Wallpaper Playlist Folder");
-    } else {
-        opts |= FOS_FILEMUSTEXIST;
-        static const COMDLG_FILTERSPEC filters[] = {
-            { L"Video Wallpapers (*.mp4;*.mkv;*.mov;*.webm;*.wmv)", L"*.mp4;*.mkv;*.mov;*.webm;*.wmv" },
-            { L"All Files (*.*)", L"*.*" }
-        };
-        dlg->SetFileTypes(ARRAYSIZE(filters), filters);
-        dlg->SetTitle(L"Select Live Wallpaper Video");
-    }
-    dlg->SetOptions(opts);
-
-    if (SUCCEEDED(dlg->Show(g_hwnd))) {
-        ComPtr<IShellItem> item;
-        if (SUCCEEDED(dlg->GetResult(&item))) {
-            PWSTR pszPath = nullptr;
-            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &pszPath)) && pszPath) {
-                std::wstring out(pszPath);
-                CoTaskMemFree(pszPath);
-                return out;
-            }
-        }
-    }
-    return {};
-}
-
-bool CreateLnkFile(const std::wstring& lnkPath, const std::wstring& exePath, const std::wstring& workDir)
-{
-    ComPtr<IShellLinkW> link;
-    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)))) {
-        return false;
-    }
-    link->SetPath(exePath.c_str());
-    link->SetWorkingDirectory(workDir.c_str());
-    link->SetDescription(L"Pryslo Studio - Hardware-Accelerated Live Wallpapers");
-    link->SetIconLocation(exePath.c_str(), 0);
-
-    ComPtr<IPersistFile> pf;
-    if (FAILED(link.As(&pf))) return false;
-    return SUCCEEDED(pf->Save(lnkPath.c_str(), TRUE));
-}
-
-void HandleCreateShortcuts()
-{
-    wchar_t exePath[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    std::wstring workDir(exePath);
-    size_t sl = workDir.find_last_of(L"\\/");
-    if (sl != std::wstring::npos) workDir.resize(sl);
-
-    int okCount = 0;
-    wchar_t dir[MAX_PATH]{};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, SHGFP_TYPE_CURRENT, dir))) {
-        if (CreateLnkFile(std::wstring(dir) + L"\\Pryslo Studio.lnk", exePath, workDir)) ++okCount;
-    }
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PROGRAMS, nullptr, SHGFP_TYPE_CURRENT, dir))) {
-        if (CreateLnkFile(std::wstring(dir) + L"\\Pryslo Studio.lnk", exePath, workDir)) ++okCount;
-    }
-    SendToastToUi(okCount > 0 ? L"Added Pryslo Studio shortcuts to Desktop & Start Menu!" : L"Failed creating shortcuts.");
-}
-
-void HandleApplyTarget(const std::wstring& target, const std::wstring& path, const std::wstring& monitor)
-{
-    std::wstring msg;
-    if (target == L"lock") {
-        Pryslo::ApplyLockWallpaperSource(path.c_str(), false, &msg);
-    } else if (target == L"desktop") {
-        Pryslo::ApplyDesktopWallpaperSource(path.c_str(), nullptr, false, &msg);
-    } else if (target == L"monitor") {
-        Pryslo::ApplyDesktopWallpaperSource(path.c_str(), monitor.c_str(), false, &msg);
-    } else if (target == L"vdesktop") {
-        auto cfg = Pryslo::LoadConfig();
-        cfg.desktop.enabled = true;
-        cfg.desktopExtra.syncWithLock = false;
-        cfg.desktopExtra.virtualDesktopVideos[monitor] = path;
-        Pryslo::SaveConfig(cfg);
-        if (Pryslo::FindProcessIdByName(Pryslo::kDesktopExeName) != 0) Pryslo::NotifyDesktopReload();
-        else Pryslo::LaunchSiblingDetached(Pryslo::kDesktopExeName);
-        msg = L"Assigned wallpaper to Virtual Desktop!";
-    } else if (target == L"both") {
-        Pryslo::ApplyLockWallpaperSource(path.c_str(), false, &msg);
-        Pryslo::ApplyDesktopWallpaperSource(path.c_str(), nullptr, false, &msg);
-        msg = L"Applied video to Lock Screen + Desktop!";
-    }
-    SendStateToUi();
-    if (!msg.empty()) SendToastToUi(msg);
-}
-
-void HandleSaveConfigJson(const std::string& jsonMsg)
-{
-    std::string cfgObj = Pryslo::detail::ExtractSection(jsonMsg, "config");
-    if (cfgObj.empty()) return;
-
-    Pryslo::PrysloConfig next = Pryslo::LoadConfig();
-    std::string lockSec = Pryslo::detail::ExtractSection(cfgObj, "lock");
-    std::string deskSec = Pryslo::detail::ExtractSection(cfgObj, "desktop");
-    std::string powSec  = Pryslo::detail::ExtractSection(cfgObj, "power");
-
-    Pryslo::detail::ParseSurface(lockSec, next.lock);
-    Pryslo::detail::ParseSurface(deskSec, next.desktop);
-    if (!deskSec.empty()) {
-        next.desktopExtra.syncWithLock      = Pryslo::detail::GetJsonBool(deskSec, "syncWithLock", next.desktopExtra.syncWithLock);
-        next.desktopExtra.pauseOnFullscreen = Pryslo::detail::GetJsonBool(deskSec, "pauseOnFullscreen", next.desktopExtra.pauseOnFullscreen);
-        next.desktopExtra.pauseOnMaximized  = Pryslo::detail::GetJsonBool(deskSec, "pauseOnMaximized", next.desktopExtra.pauseOnMaximized);
-        next.desktopExtra.pauseApps            = Pryslo::detail::GetJsonString(deskSec, "pauseApps", next.desktopExtra.pauseApps);
-        next.desktopExtra.preferIntegratedGpu  = Pryslo::detail::GetJsonBool(deskSec, "preferIntegratedGpu", next.desktopExtra.preferIntegratedGpu);
-        next.desktopExtra.oledIdleMinutes      = Pryslo::detail::GetJsonInt(deskSec, "oledIdleMinutes", next.desktopExtra.oledIdleMinutes);
-        next.desktopExtra.oledPixelShift       = Pryslo::detail::GetJsonBool(deskSec, "oledPixelShift", next.desktopExtra.oledPixelShift);
-        next.desktopExtra.autoMuteOnOtherAudio = Pryslo::detail::GetJsonBool(deskSec, "autoMuteOnOtherAudio", next.desktopExtra.autoMuteOnOtherAudio);
-        next.desktopExtra.parallaxStrength     = Pryslo::detail::GetJsonDouble(deskSec, "parallaxStrength", next.desktopExtra.parallaxStrength);
-        next.desktopExtra.visualizerEnabled    = Pryslo::detail::GetJsonBool(deskSec, "visualizerEnabled", next.desktopExtra.visualizerEnabled);
-        next.desktopExtra.visualizerOpacity    = Pryslo::detail::GetJsonDouble(deskSec, "visualizerOpacity", next.desktopExtra.visualizerOpacity);
-        next.desktopExtra.widgetEnabled        = Pryslo::detail::GetJsonBool(deskSec, "widgetEnabled", next.desktopExtra.widgetEnabled);
-        next.desktopExtra.widgetShowClock      = Pryslo::detail::GetJsonBool(deskSec, "widgetShowClock", next.desktopExtra.widgetShowClock);
-        next.desktopExtra.widgetShowStats      = Pryslo::detail::GetJsonBool(deskSec, "widgetShowStats", next.desktopExtra.widgetShowStats);
-        Pryslo::detail::ParseStringMapSection(deskSec, "monitors", next.desktopExtra.monitorVideos);
-        Pryslo::detail::ParseStringMapSection(deskSec, "virtualDesktops", next.desktopExtra.virtualDesktopVideos);
-    }
-    if (!powSec.empty()) {
-        next.power.pauseOnBatterySaver = Pryslo::detail::GetJsonBool(powSec, "pauseOnBatterySaver", next.power.pauseOnBatterySaver);
-        next.power.pauseOnBattery      = Pryslo::detail::GetJsonBool(powSec, "pauseOnBattery", next.power.pauseOnBattery);
-        next.power.batteryFpsCap       = Pryslo::detail::GetJsonInt(powSec, "batteryFpsCap", next.power.batteryFpsCap);
-        next.power.pauseOnDisplayOff   = Pryslo::detail::GetJsonBool(powSec, "pauseOnDisplayOff", next.power.pauseOnDisplayOff);
-    }
-
-    Pryslo::SaveConfig(next);
-    if (Pryslo::FindProcessIdByName(Pryslo::kDesktopExeName) != 0) {
-        Pryslo::NotifyDesktopReload();
-    } else if (next.desktop.enabled || next.desktopExtra.syncWithLock) {
-        Pryslo::LaunchSiblingDetached(Pryslo::kDesktopExeName);
-    }
-}
-
-void HandleWebMessage(const std::wstring& rawMsgW, const std::wstring& droppedPath = L"")
-{
-    std::string msg = Pryslo::detail::WideToUtf8(rawMsgW);
-    size_t pos = 0;
-    Pryslo::detail::SkipWs(msg, pos);
-    if (pos < msg.size() && msg[pos] == '"') {
-        std::string unwrapped;
-        if (Pryslo::detail::ReadJsonStringToken(msg, pos, unwrapped)) {
-            msg = std::move(unwrapped);
-        }
-    }
-    std::wstring type = Pryslo::detail::GetJsonString(msg, "type", L"");
-
-    if (type == L"getState") {
-        SendStateToUi();
-    } else if (type == L"dropApply") {
-        std::wstring target = Pryslo::detail::GetJsonString(msg, "target", L"both");
-        std::wstring mon = Pryslo::detail::GetJsonString(msg, "monitor", L"");
-        std::wstring path = droppedPath.empty() ? Pryslo::detail::GetJsonString(msg, "path", L"") : droppedPath;
-        if (path.empty()) {
-            SendToastToUi(L"Could not read dropped file path.");
-            return;
-        }
-        DWORD attrs = GetFileAttributesW(path.c_str());
-        bool isDir = (attrs != INVALID_FILE_ATTRIBUTES) && (attrs & FILE_ATTRIBUTE_DIRECTORY);
-        if (isDir || Pryslo::IsSupportedVideoExtension(path)) {
-            HandleApplyTarget(target, path, mon);
-        } else {
-            SendToastToUi(L"Drop a video (.mp4, .mkv, .webm) or folder.");
-        }
-    } else if (type == L"browseFile" || type == L"browseFolder") {
-        std::wstring target = Pryslo::detail::GetJsonString(msg, "target", L"both");
-        std::wstring mon = Pryslo::detail::GetJsonString(msg, "monitor", L"");
-        std::wstring picked = ShowOpenDialog(type == L"browseFolder");
-        if (!picked.empty()) {
-            HandleApplyTarget(target, picked, mon);
-        }
-    } else if (type == L"applyVideo") {
-        std::wstring target = Pryslo::detail::GetJsonString(msg, "target", L"both");
-        std::wstring path = Pryslo::detail::GetJsonString(msg, "path", L"");
-        std::wstring mon = Pryslo::detail::GetJsonString(msg, "monitor", L"");
-        if (!path.empty()) HandleApplyTarget(target, path, mon);
-    } else if (type == L"clearMonitor") {
-        std::wstring mon = Pryslo::detail::GetJsonString(msg, "monitor", L"");
-        auto cfg = Pryslo::LoadConfig();
-        cfg.desktopExtra.monitorVideos.erase(mon);
-        Pryslo::SaveConfig(cfg);
-        Pryslo::NotifyDesktopReload();
-        SendStateToUi();
-        SendToastToUi(L"Reset display to shared wallpaper.");
-    } else if (type == L"clearVirtualDesktop") {
-        std::wstring vd = Pryslo::detail::GetJsonString(msg, "vdesktop", L"");
-        auto cfg = Pryslo::LoadConfig();
-        cfg.desktopExtra.virtualDesktopVideos.erase(vd);
-        Pryslo::SaveConfig(cfg);
-        Pryslo::NotifyDesktopReload();
-        SendStateToUi();
-        SendToastToUi(L"Reset Virtual Desktop to shared wallpaper.");
-    } else if (type == L"clearSurface") {
-        std::wstring target = Pryslo::detail::GetJsonString(msg, "target", L"both");
-        auto cfg = Pryslo::LoadConfig();
-        if (target == L"lock" || target == L"both") {
-            cfg.lock.enabled = false;
-            cfg.lock.videoPath.clear();
-            cfg.lock.folderPath.clear();
-        }
-        if (target == L"desktop" || target == L"both") {
-            cfg.desktop.enabled = false;
-            cfg.desktop.videoPath.clear();
-            cfg.desktop.folderPath.clear();
-            cfg.desktopExtra.syncWithLock = false;
-        }
-        Pryslo::SaveConfig(cfg);
-        if (Pryslo::FindProcessIdByName(Pryslo::kDesktopExeName) != 0) {
-            Pryslo::NotifyDesktopReload();
-        }
-        SendStateToUi();
-        SendToastToUi(target == L"lock" ? L"Cleared Lock Screen wallpaper." :
-                      target == L"desktop" ? L"Cleared Desktop wallpaper." :
-                      L"Cleared all wallpapers.");
-    } else if (type == L"saveConfig") {
-        HandleSaveConfigJson(msg);
-    } else if (type == L"desktopAction") {
-        std::wstring act = Pryslo::detail::GetJsonString(msg, "action", L"");
-        HWND hDesk = FindWindowW(Pryslo::kDesktopMsgClass, nullptr);
-        if (act == L"start") {
-            Pryslo::LaunchSiblingDetached(Pryslo::kDesktopExeName);
-            Sleep(250);
-            SendToastToUi(L"Desktop engine started.");
-        } else if (act == L"stop") {
-            if (hDesk) PostMessageW(hDesk, Pryslo::WM_PRYSLO_QUIT, 0, 0);
-            Sleep(250);
-            SendToastToUi(L"Desktop engine stopped.");
-        } else if (act == L"pause") {
-            if (hDesk) PostMessageW(hDesk, Pryslo::WM_PRYSLO_PAUSE_TOGGLE, 0, 0);
-            SendToastToUi(L"Toggled wallpaper playback.");
-        } else if (act == L"next") {
-            if (hDesk) PostMessageW(hDesk, Pryslo::WM_PRYSLO_NEXT_TRACK, 0, 0);
-            SendToastToUi(L"Switched to next playlist video.");
-        }
-        SendStateToUi();
-    } else if (type == L"serviceAction") {
-        std::wstring act = Pryslo::detail::GetJsonString(msg, "action", L"");
-        HWND targetHwnd = g_hwnd;
-        std::thread([act, targetHwnd]() {
-            std::wstring* outMsg = new std::wstring();
-            Pryslo::RunElevatedServiceCommand(act == L"uninstall" ? L"--uninstall" : L"--install", outMsg);
-            if (!PostMessageW(targetHwnd, WM_APP + 201, 0, reinterpret_cast<LPARAM>(outMsg))) {
-                delete outMsg;
-            }
-        }).detach();
-    } else if (type == L"createShortcuts") {
-        HandleCreateShortcuts();
-    } else if (type == L"dragWindow") {
-        ReleaseCapture();
-        SendMessageW(g_hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
-    } else if (type == L"winMin") {
-        ShowWindow(g_hwnd, SW_MINIMIZE);
-    } else if (type == L"winMax") {
-        ShowWindow(g_hwnd, IsZoomed(g_hwnd) ? SW_RESTORE : SW_MAXIMIZE);
-    } else if (type == L"winClose") {
-        PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
-    }
-}
-
-void HandleMediaStreamRequest(ICoreWebView2WebResourceRequestedEventArgs* args)
-{
-    ComPtr<ICoreWebView2WebResourceRequest> req;
-    if (FAILED(args->get_Request(&req))) return;
-
-    PWSTR uriRaw = nullptr;
-    if (FAILED(req->get_Uri(&uriRaw)) || !uriRaw) return;
-    std::wstring uri(uriRaw);
-    CoTaskMemFree(uriRaw);
-
-    size_t qPos = uri.find(L"path=");
-    if (qPos == std::wstring::npos) return;
-    std::wstring filePath = UrlDecodeUtf8(uri.substr(qPos + 5));
-    if (filePath.empty() || !Pryslo::IsSupportedVideoExtension(filePath)) return;
-
-    ComPtr<IStream> fileStream;
-    if (FAILED(SHCreateStreamOnFileEx(filePath.c_str(), STGM_READ | STGM_SHARE_DENY_NONE,
-        FILE_ATTRIBUTE_NORMAL, FALSE, nullptr, &fileStream)))
+    std::vector<RowSpec> BuildPowerRows()
     {
-        return;
+        auto& pw = m_state.config.power;
+        auto& ex = m_state.config.desktopExtra;
+        return {
+            { L"\uE7FC", L"Pause for fullscreen apps", L"Suspend playback while games or fullscreen apps run", L"Power", L"fullscreen game pause", false, false,
+                [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.pauseOnFullscreen, [this, &ex](bool on) { ex.pauseOnFullscreen = on; QueueSave(true); }); } },
+            { L"\uE737", L"Pause under maximized windows", L"Per-monitor check pauses covered displays", L"Power", L"maximized occlusion monitor", false, false,
+                [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.pauseOnMaximized, [this, &ex](bool on) { ex.pauseOnMaximized = on; QueueSave(true); }); } },
+            { L"\uE7F8", L"Pause when display turns off", L"Suspend decoding when monitors enter standby", L"Power", L"screen display off sleep", false, false,
+                [this, &pw](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, pw.pauseOnDisplayOff, [this, &pw](bool on) { pw.pauseOnDisplayOff = on; QueueSave(true); }); } },
+            { L"\uE74C", L"Pause for specific apps", L"Comma-separated .exe names (e.g. obs64.exe)", L"Power", L"pause apps process obs blender", false, false,
+                [this, &ex](D2D1_RECT_F rr) { DrawTextBox({ rr.right - 205.0f, rr.top + 4.0f, rr.right, rr.top + 32.0f }, ex.pauseApps, L"obs64.exe, blender.exe", FocusField::PauseApps); } },
+            { L"\uEBAA", L"Pause on Battery Saver", L"Zero CPU/GPU when Windows Energy Saver turns on", L"Power", L"battery saver energy", false, false,
+                [this, &pw](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, pw.pauseOnBatterySaver, [this, &pw](bool on) { pw.pauseOnBatterySaver = on; QueueSave(true); }); } },
+            { L"\uE83F", L"Pause whenever unplugged", L"Freeze on static poster when AC charger is unplugged", L"Power", L"battery unplugged laptop", false, false,
+                [this, &pw](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, pw.pauseOnBattery, [this, &pw](bool on) { pw.pauseOnBattery = on; QueueSave(true); }); } },
+            { L"\uEA68", L"Battery frame rate limit", L"Cap frame rate on battery if not paused", L"Power", L"battery fps cap", false, pw.pauseOnBattery,
+                [this, &pw](D2D1_RECT_F rr) {
+                    DrawSeg(rr.right, rr.top + 5.0f, {{L"Off",0},{L"30",30},{L"24",24},{L"15",15}}, pw.batteryFpsCap, [this, &pw](int v) {
+                        pw.batteryFpsCap = v; QueueSave(true);
+                    });
+                } },
+            { L"\uE950", L"Pin to integrated GPU (iGPU)", L"Keep discrete NVIDIA/AMD GPU asleep on laptops", L"Power", L"laptop igpu dgpu optimus", false, false,
+                [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.preferIntegratedGpu, [this, &ex](bool on) { ex.preferIntegratedGpu = on; QueueSave(true); }); } },
+            { L"\uE708", L"OLED true-black idle timeout", L"Fade desktop to #000000 and pause after idle", L"Power", L"oled burn in black idle", false, false,
+                [this, &ex](D2D1_RECT_F rr) {
+                    DrawSeg(rr.right, rr.top + 5.0f, {{L"Off",0},{L"3m",3},{L"5m",5},{L"10m",10},{L"15m",15}}, ex.oledIdleMinutes, [this, &ex](int v) {
+                        ex.oledIdleMinutes = v; QueueSave(true);
+                    });
+                } },
+            { L"\uE7C2", L"Subtle OLED pixel-shift", L"Slowly drift wallpaper by +-3 px", L"Power", L"oled pixel shift drift", false, false,
+                [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.oledPixelShift, [this, &ex](bool on) { ex.oledPixelShift = on; QueueSave(true); }); } }
+        };
     }
 
-    STATSTG st{};
-    if (FAILED(fileStream->Stat(&st, STATFLAG_NONAME)) || st.cbSize.QuadPart == 0) return;
-    ULONGLONG total = st.cbSize.QuadPart;
+    std::vector<RowSpec> BuildSystemRows()
+    {
+        wchar_t deskDesc[128]{};
+        if (m_state.desktopPid) {
+            swprintf_s(deskDesc, L"Running (PID %lu, %.1f MB) with Tray icon", m_state.desktopPid, m_state.desktopMemMB);
+        } else {
+            wcscpy_s(deskDesc, L"Stopped");
+        }
+        return {
+            { L"\uE770", L"Boot service (PrysloService)", m_state.serviceState + L" — cold-boot Lock Screen", L"System", L"service boot local system uac", false, false,
+                [this](D2D1_RECT_F rr) {
+                    DrawButton({ rr.right - 186.0f, rr.top + 5.0f, rr.right - 84.0f, rr.top + 31.0f },
+                        m_state.serviceRunning ? L"Reinstall" : L"Install", true, false, [this]() { TriggerServiceAction(L"--install"); });
+                    DrawButton({ rr.right - 78.0f, rr.top + 5.0f, rr.right, rr.top + 31.0f },
+                        L"Uninstall", false, true, [this]() { TriggerServiceAction(L"--uninstall"); });
+                } },
+            { L"\uE7F4", L"Desktop background engine", deskDesc, L"System", L"desktop engine process tray", false, false,
+                [this](D2D1_RECT_F rr) {
+                    DrawButton({ rr.right - 196.0f, rr.top + 5.0f, rr.right - 138.0f, rr.top + 31.0f }, L"Start", false, false, [this]() {
+                        Pryslo::LaunchSiblingDetached(Pryslo::kDesktopExeName); Sleep(200); m_state.Refresh(false); ShowToast(L"Desktop engine started."); Invalidate();
+                    });
+                    DrawButton({ rr.right - 132.0f, rr.top + 5.0f, rr.right - 64.0f, rr.top + 31.0f }, L"Pause", false, false, [this]() {
+                        if (HWND h = FindWindowW(Pryslo::kDesktopMsgClass, nullptr)) PostMessageW(h, Pryslo::WM_PRYSLO_PAUSE_TOGGLE, 0, 0);
+                        ShowToast(L"Toggled playback.");
+                    });
+                    DrawButton({ rr.right - 58.0f, rr.top + 5.0f, rr.right, rr.top + 31.0f }, L"Stop", false, true, [this]() {
+                        if (HWND h = FindWindowW(Pryslo::kDesktopMsgClass, nullptr)) PostMessageW(h, Pryslo::WM_PRYSLO_QUIT, 0, 0);
+                        Sleep(200); m_state.Refresh(false); ShowToast(L"Desktop engine stopped."); Invalidate();
+                    });
+                } },
+            { L"\uE8A9", L"Desktop & Start Menu shortcuts", L"Add Pryslo Studio shortcuts for quick access", L"System", L"shortcut pin start menu", false, false,
+                [this](D2D1_RECT_F rr) {
+                    DrawButton({ rr.right - 132.0f, rr.top + 5.0f, rr.right, rr.top + 31.0f }, L"Create shortcuts", true, false, [this]() {
+                        ShowToast(StudioState::CreateShortcuts());
+                    });
+                } }
+        };
+    }
 
-    const wchar_t* mime = Pryslo::GetMimeTypeForVideo(filePath);
+    void TriggerServiceAction(const std::wstring& flag)
+    {
+        HWND hwnd = m_hwnd;
+        std::thread([flag, hwnd]() {
+            auto* out = new std::wstring();
+            Pryslo::RunElevatedServiceCommand(flag.c_str(), out);
+            if (!PostMessageW(hwnd, kMsgAsyncDone, 0, reinterpret_cast<LPARAM>(out))) delete out;
+        }).detach();
+    }
 
-    ComPtr<ICoreWebView2HttpRequestHeaders> hdrs;
-    PWSTR rangeVal = nullptr;
-    bool hasRange = false;
-    ULONGLONG start = 0;
-    ULONGLONG end = total - 1;
-    if (SUCCEEDED(req->get_Headers(&hdrs)) && SUCCEEDED(hdrs->GetHeader(L"Range", &rangeVal)) && rangeVal) {
-        std::wstring r(rangeVal);
-        CoTaskMemFree(rangeVal);
-        if (r.rfind(L"bytes=", 0) == 0) {
-            std::wstring spec = r.substr(6);
-            size_t dash = spec.find(L'-');
-            if (dash != std::wstring::npos) {
-                std::wstring s1 = spec.substr(0, dash);
-                std::wstring s2 = spec.substr(dash + 1);
-                if (!s1.empty()) {
-                    start = _wcstoui64(s1.c_str(), nullptr, 10);
-                    if (!s2.empty()) end = _wcstoui64(s2.c_str(), nullptr, 10);
-                    else end = std::min<ULONGLONG>(start + (2ULL * 1024ULL * 1024ULL) - 1, total - 1);
-                    if (end >= total) end = total - 1;
-                    if (start <= end) hasRange = true;
+    void Render()
+    {
+        if (!m_d2dCtx || !m_targetBmp) return;
+        m_hits.clear();
+        m_nextHitId = 1;
+
+        float W = ClientDipW(), H = ClientDipH();
+        m_d2dCtx->SetTarget(m_targetBmp.Get());
+        m_d2dCtx->BeginDraw();
+        m_d2dCtx->Clear(D2D1::ColorF(18.0f / 255.0f, 18.0f / 255.0f, 20.0f / 255.0f, 0.56f));
+
+        // Titlebar (36 DIPs)
+        float tbAlpha = m_winActive ? 1.0f : 0.55f;
+        DrawTxt(L"\uE768", m_fCap.Get(), { 12.0f, 0.0f, 32.0f, 36.0f }, C(0x0A84FF, tbAlpha), DWRITE_TEXT_ALIGNMENT_CENTER);
+        DrawTxt(L"Pryslo", m_fSub.Get(), { 34.0f, 0.0f, 180.0f, 36.0f }, C(0xFFFFFF, 0.80f * tbAlpha));
+
+        auto drawCap = [&](float x, const wchar_t* gl, bool isClose, std::function<void()> fn) {
+            D2D1_RECT_F r{ x, 0.0f, x + 46.0f, 32.0f };
+            int id = AddHit(r, std::move(fn));
+            bool hov = (m_hoverHit == id);
+            if (hov) {
+                m_br->SetColor(isClose ? C(0xC42B1C) : C(0xFFFFFF, 0.08f));
+                m_d2dCtx->FillRectangle(r, m_br.Get());
+            }
+            DrawTxt(gl, m_fCap.Get(), r, C(0xFFFFFF, (hov ? 1.0f : 0.78f) * tbAlpha), DWRITE_TEXT_ALIGNMENT_CENTER);
+        };
+        drawCap(W - 138.0f, L"\uE921", false, [this]() { ShowWindow(m_hwnd, SW_MINIMIZE); });
+        drawCap(W - 92.0f, IsZoomed(m_hwnd) ? L"\uE923" : L"\uE922", false, [this]() {
+            ShowWindow(m_hwnd, IsZoomed(m_hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+        });
+        drawCap(W - 46.0f, L"\uE8BB", true, [this]() { PostMessageW(m_hwnd, WM_CLOSE, 0, 0); });
+
+        // Sidebar
+        bool compact = (W < 680.0f);
+        float sideW = compact ? 58.0f : 238.0f;
+        if (!compact) {
+            DrawTextBox({ 16.0f, 44.0f, sideW - 12.0f, 76.0f }, m_searchQuery, L"Search settings", FocusField::Search, true);
+        }
+
+        float ny = compact ? 44.0f : 90.0f;
+        for (auto const& t : kNavDefs) {
+            if (t.sep) {
+                m_br->SetColor(C(0xFFFFFF, 0.08f));
+                m_d2dCtx->FillRectangle({ 18.0f, ny + 6.0f, sideW - 18.0f, ny + 7.0f }, m_br.Get());
+                ny += 14.0f;
+                continue;
+            }
+            D2D1_RECT_F nr{ compact ? 6.0f : 12.0f, ny, sideW - 8.0f, ny + 34.0f };
+            TabId tid = t.id;
+            int id = AddHit(nr, [this, tid]() {
+                m_searchQuery.clear();
+                m_tab = tid;
+                m_scrollY = 0.0f;
+                if (tid == TabId::Logs) m_state.RefreshLogs();
+                if (tid == TabId::Library) m_state.RefreshLibrary();
+                SyncPreviews();
+                Invalidate();
+            });
+            bool act = (m_searchQuery.empty() && m_tab == tid);
+            bool hov = (m_hoverHit == id);
+            if (act) {
+                FillRR(nr, 5.0f, C(0xFFFFFF, 0.082f));
+                FillRR({ nr.left, nr.top + 9.0f, nr.left + 3.0f, nr.bottom - 9.0f }, 1.5f, C(0x0A84FF));
+            } else if (hov) {
+                FillRR(nr, 5.0f, C(0xFFFFFF, 0.055f));
+            }
+            if (compact) {
+                DrawTxt(t.glyph, m_fIcon.Get(), nr, C(0xFFFFFF, act ? 1.0f : 0.78f), DWRITE_TEXT_ALIGNMENT_CENTER);
+            } else {
+                DrawTxt(t.glyph, m_fIcon.Get(), { nr.left + 8.0f, nr.top, nr.left + 36.0f, nr.bottom },
+                    C(0xFFFFFF, act ? 1.0f : 0.78f), DWRITE_TEXT_ALIGNMENT_CENTER);
+                DrawTxt(t.label, m_fBody.Get(), { nr.left + 40.0f, nr.top, nr.right - 8.0f, nr.bottom },
+                    C(0xFFFFFF, act ? 1.0f : 0.78f));
+            }
+            ny += 36.0f;
+        }
+
+        if (!compact) {
+            m_br->SetColor(C(0xFFFFFF, 0.08f));
+            m_d2dCtx->FillRectangle({ 18.0f, H - 56.0f, sideW - 18.0f, H - 55.0f }, m_br.Get());
+            m_br->SetColor(m_state.serviceRunning ? C(0x30D158) : C(0xFFD60A));
+            m_d2dCtx->FillEllipse(D2D1::Ellipse({ 24.0f, H - 39.0f }, 3.0f, 3.0f), m_br.Get());
+            DrawTxt(m_state.serviceRunning ? L"Service: Running" : L"Service: User mode", m_fSub.Get(),
+                { 34.0f, H - 48.0f, sideW - 12.0f, H - 30.0f }, C(0xFFFFFF, 0.56f));
+
+            m_br->SetColor(m_state.desktopPid ? C(0x30D158) : C(0xFF453A));
+            m_d2dCtx->FillEllipse(D2D1::Ellipse({ 24.0f, H - 20.0f }, 3.0f, 3.0f), m_br.Get());
+            wchar_t dBuf[64]{};
+            if (m_state.desktopPid) swprintf_s(dBuf, L"Desktop: %.1f MB", m_state.desktopMemMB);
+            else wcscpy_s(dBuf, L"Desktop: Stopped");
+            DrawTxt(dBuf, m_fSub.Get(), { 34.0f, H - 29.0f, sideW - 12.0f, H - 11.0f }, C(0xFFFFFF, 0.56f));
+        }
+
+        // Scrollable Content Area
+        D2D1_RECT_F view{ sideW + 14.0f, 40.0f, W - 22.0f, H - 12.0f };
+        float cw = std::min(1080.0f, view.right - view.left);
+        float cx = view.left;
+        m_d2dCtx->PushAxisAlignedClip(view, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+        float y = view.top - m_scrollY;
+        float startY = y;
+
+        if (!m_searchQuery.empty()) {
+            DrawTxt(L"Search results", m_fTitle.Get(), { cx, y, cx + cw, y + 36.0f }, C(0xFFFFFF, 0.94f));
+            y += 46.0f;
+            std::wstring q = m_searchQuery;
+            std::transform(q.begin(), q.end(), q.begin(), ::towlower);
+            std::vector<RowSpec> hits;
+            auto collect = [&](const std::vector<RowSpec>& list) {
+                for (auto const& r : list) {
+                    std::wstring hay = r.name + L" " + r.desc + L" " + r.category + L" " + r.tags;
+                    std::transform(hay.begin(), hay.end(), hay.begin(), ::towlower);
+                    if (hay.find(q) != std::wstring::npos) hits.push_back(r);
                 }
+            };
+            collect(BuildCustomizeRows(false));
+            collect(BuildCustomizeRows(true));
+            collect(BuildPowerRows());
+            collect(BuildSystemRows());
+            if (hits.empty()) {
+                DrawTxt(L"No settings match your search.", m_fSub.Get(), { cx + 4.0f, y, cx + cw, y + 28.0f }, C(0xFFFFFF, 0.56f));
+                y += 34.0f;
+            } else {
+                y += DrawRowsGrid(cx, y, cw, hits);
+            }
+        } else {
+            const wchar_t* pageTitle = L"Wallpapers";
+            for (auto const& t : kNavDefs) if (!t.sep && t.id == m_tab) pageTitle = t.label;
+            DrawTxt(pageTitle, m_fTitle.Get(), { cx, y, cx + cw - 200.0f, y + 36.0f }, C(0xFFFFFF, 0.94f));
+            if (m_tab == TabId::Customize) {
+                DrawSeg(cx + cw, y + 5.0f, {{L"Lock Screen",0},{L"Desktop",1}}, m_customTarget, [this](int v) {
+                    m_customTarget = v;
+                    auto& s = (v == 1) ? m_state.config.desktop : m_state.config.lock;
+                    wchar_t b1[32]{}, b2[32]{};
+                    swprintf_s(b1, L"%.1f", s.trimStartSec); swprintf_s(b2, L"%.1f", s.trimEndSec);
+                    m_trimStartStr = b1; m_trimEndStr = b2;
+                    SyncPreviews();
+                    Invalidate();
+                });
+            } else if (m_tab == TabId::Power) {
+                const wchar_t* pTxt = m_state.batterySaver ? L"Battery Saver Active" : (m_state.acPower ? L"On AC Power" : L"On Battery");
+                D2D1_RECT_F pr{ cx + cw - 130.0f, y + 7.0f, cx + cw, y + 29.0f };
+                FillRR(pr, 11.0f, m_state.batterySaver ? C(0xFFD60A, 0.16f) : C(0x30D158, 0.16f));
+                DrawTxt(pTxt, m_fSub.Get(), pr, m_state.batterySaver ? C(0xFFD60A) : C(0x30D158), DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+            y += 46.0f;
+
+            if (m_tab == TabId::Wallpapers) y = RenderWallpapersPage(cx, y, cw);
+            else if (m_tab == TabId::Customize) y = RenderCustomizePage(cx, y, cw);
+            else if (m_tab == TabId::Library) y = RenderLibraryPage(cx, y, cw);
+            else if (m_tab == TabId::Monitors) y = RenderMonitorsPage(cx, y, cw);
+            else if (m_tab == TabId::Power) y = RenderPowerPage(cx, y, cw);
+            else if (m_tab == TabId::System) y = RenderSystemPage(cx, y, cw);
+            else if (m_tab == TabId::Logs) y = RenderLogsPage(cx, y, cw);
+        }
+
+        m_maxScrollY = std::max(0.0f, (y - startY) - (view.bottom - view.top) + 24.0f);
+        m_scrollY = std::clamp(m_scrollY, 0.0f, m_maxScrollY);
+        m_d2dCtx->PopAxisAlignedClip();
+
+        // Lively-style Drag & Drop Overlay
+        if (m_dragActive) {
+            D2D1_RECT_F ov{ 14.0f, 44.0f, W - 14.0f, H - 14.0f };
+            FillRR(ov, 12.0f, C(0x0C0E12, 0.88f));
+            StrokeRR(ov, 12.0f, C(0x0A84FF, 0.65f), 2.0f);
+            float midY = (ov.top + ov.bottom) * 0.5f;
+            DrawTxt(L"Drop video or playlist folder", m_fTitle.Get(), { ov.left, midY - 120.0f, ov.right, midY - 84.0f },
+                C(0xFFFFFF), DWRITE_TEXT_ALIGNMENT_CENTER);
+            DrawTxt(L"Supports .mp4, .mkv, .mov, .webm, .wmv or a folder playlist", m_fSub.Get(),
+                { ov.left, midY - 82.0f, ov.right, midY - 60.0f }, C(0xFFFFFF, 0.6f), DWRITE_TEXT_ALIGNMENT_CENTER);
+
+            struct Zone { const wchar_t* gl; const wchar_t* t; const wchar_t* d; } zones[3] = {
+                { L"\uE72E", L"Lock Screen", L"Play on Windows Lock Screen" },
+                { L"\uE8B9", L"Lock + Desktop", L"Apply to both screens" },
+                { L"\uE7F4", L"Desktop", L"Play behind Desktop icons" }
+            };
+            float zw = 185.0f, zg = 14.0f, zx0 = (W - (zw * 3.0f + zg * 2.0f)) * 0.5f;
+            for (int zi = 0; zi < 3; ++zi) {
+                D2D1_RECT_F zr{ zx0 + zi * (zw + zg), midY - 34.0f, zx0 + zi * (zw + zg) + zw, midY + 94.0f };
+                bool hot = (m_dragZone == zi);
+                FillRR(zr, 10.0f, hot ? C(0x0A84FF, 0.24f) : C(0xFFFFFF, 0.06f));
+                StrokeRR(zr, 10.0f, hot ? C(0x0A84FF) : C(0xFFFFFF, 0.14f));
+                DrawTxt(zones[zi].gl, m_fClock.Get(), { zr.left, zr.top + 18.0f, zr.right, zr.top + 48.0f }, C(0x5AB0FF), DWRITE_TEXT_ALIGNMENT_CENTER);
+                DrawTxt(zones[zi].t, m_fSec.Get(), { zr.left + 8.0f, zr.top + 56.0f, zr.right - 8.0f, zr.top + 78.0f }, C(0xFFFFFF), DWRITE_TEXT_ALIGNMENT_CENTER);
+                DrawTxt(zones[zi].d, m_fSub.Get(), { zr.left + 8.0f, zr.top + 80.0f, zr.right - 8.0f, zr.top + 104.0f }, C(0xFFFFFF, 0.6f), DWRITE_TEXT_ALIGNMENT_CENTER);
             }
         }
-    }
 
-    ComPtr<ICoreWebView2WebResourceResponse> resp;
-    if (hasRange) {
-        ULONGLONG sliceLen = (end - start) + 1;
-        ComPtr<IStream> sliced;
-        sliced.Attach(new SlicedStream(fileStream, start, sliceLen));
-
-        wchar_t respHdrs[512]{};
-        swprintf_s(respHdrs,
-            L"Content-Type: %s\r\nAccept-Ranges: bytes\r\nContent-Range: bytes %llu-%llu/%llu\r\nContent-Length: %llu",
-            mime, start, end, total, sliceLen);
-
-        if (SUCCEEDED(g_env->CreateWebResourceResponse(sliced.Get(), 206, L"Partial Content", respHdrs, &resp))) {
-            args->put_Response(resp.Get());
+        // Toast Notification
+        if (m_toastVisible && !m_toastText.empty()) {
+            float tw = std::min(460.0f, static_cast<float>(m_toastText.size()) * 7.2f + 32.0f);
+            D2D1_RECT_F tr{ W - tw - 20.0f, H - 48.0f, W - 20.0f, H - 16.0f };
+            FillRR(tr, 6.0f, C(0x1C1C20, 0.96f));
+            StrokeRR(tr, 6.0f, C(0xFFFFFF, 0.16f));
+            DrawTxt(m_toastText, m_fBody.Get(), tr, C(0xFFFFFF), DWRITE_TEXT_ALIGNMENT_CENTER);
         }
-    } else {
-        wchar_t respHdrs[256]{};
-        swprintf_s(respHdrs, L"Content-Type: %s\r\nAccept-Ranges: bytes\r\nContent-Length: %llu", mime, total);
-        if (SUCCEEDED(g_env->CreateWebResourceResponse(fileStream.Get(), 200, L"OK", respHdrs, &resp))) {
-            args->put_Response(resp.Get());
+
+        m_d2dCtx->EndDraw();
+        m_swapChain->Present(1, 0);
+    }
+
+    float RenderWallpapersPage(float x, float y, float w)
+    {
+        auto& cfg = m_state.config;
+        if (cfg.lock.enabled && !m_state.serviceRunning) {
+            D2D1_RECT_F br{ x, y, x + w, y + 54.0f };
+            FillRR(br, 6.0f, C(0x0A84FF, 0.12f));
+            StrokeRR(br, 6.0f, C(0x0A84FF, 0.30f));
+            DrawTxt(L"\uE946", m_fIcon.Get(), { x + 12.0f, y, x + 38.0f, y + 54.0f }, C(0x0A84FF), DWRITE_TEXT_ALIGNMENT_CENTER);
+            DrawTxt(L"Install background service for cold-boot Lock Screen", m_fBody.Get(), { x + 44.0f, y + 8.0f, x + w - 130.0f, y + 26.0f }, C(0xFFFFFF));
+            DrawTxt(L"PrysloService is not running. Install once (UAC) for live Lock Screen before sign-in.", m_fSub.Get(), { x + 44.0f, y + 27.0f, x + w - 130.0f, y + 46.0f }, C(0xFFFFFF, 0.6f));
+            DrawButton({ x + w - 122.0f, y + 14.0f, x + w - 12.0f, y + 40.0f }, L"Install Service", true, false, [this]() { TriggerServiceAction(L"--install"); });
+            y += 66.0f;
+        } else if ((cfg.desktop.enabled || cfg.desktopExtra.syncWithLock) && !m_state.desktopPid) {
+            D2D1_RECT_F br{ x, y, x + w, y + 54.0f };
+            FillRR(br, 6.0f, C(0xFFD60A, 0.09f));
+            StrokeRR(br, 6.0f, C(0xFFD60A, 0.25f));
+            DrawTxt(L"\uE7BA", m_fIcon.Get(), { x + 12.0f, y, x + 38.0f, y + 54.0f }, C(0xFFD60A), DWRITE_TEXT_ALIGNMENT_CENTER);
+            DrawTxt(L"Desktop engine is not running", m_fBody.Get(), { x + 44.0f, y + 8.0f, x + w - 130.0f, y + 26.0f }, C(0xFFFFFF));
+            DrawTxt(L"Desktop wallpaper is enabled but the background engine is stopped.", m_fSub.Get(), { x + 44.0f, y + 27.0f, x + w - 130.0f, y + 46.0f }, C(0xFFFFFF, 0.6f));
+            DrawButton({ x + w - 122.0f, y + 14.0f, x + w - 12.0f, y + 40.0f }, L"Start Engine", true, false, [this]() {
+                Pryslo::LaunchSiblingDetached(Pryslo::kDesktopExeName); Sleep(200); m_state.Refresh(false); ShowToast(L"Desktop engine started."); Invalidate();
+            });
+            y += 66.0f;
         }
-    }
-}
 
-void ResizeWebView()
-{
-    if (!g_ctrl || !g_hwnd) return;
-    RECT rc{};
-    GetClientRect(g_hwnd, &rc);
-    if (!IsZoomed(g_hwnd)) {
-        rc.top += 2; // Keep thin top-edge native resize border active over Mica
-    }
-    g_ctrl->put_Bounds(rc);
-}
+        // Side-by-side Live Stage Cards
+        float gap = 10.0f;
+        float cw = (w - gap) * 0.5f;
+        float thumbH = cw * 9.0f / 16.0f;
+        float cardH = thumbH + 98.0f;
 
-void SendWinStateToUi(bool active)
-{
-    if (!g_wv || !g_hwnd) return;
-    char buf[128]{};
-    snprintf(buf, sizeof(buf), "{\"type\":\"winState\",\"maximized\":%s,\"active\":%s}",
-        IsZoomed(g_hwnd) ? "true" : "false", active ? "true" : "false");
-    std::wstring w = Pryslo::detail::Utf8ToWide(buf);
-    g_wv->PostWebMessageAsJson(w.c_str());
-}
+        for (int idx = 0; idx < 2; ++idx) {
+            bool isLock = (idx == 0);
+            float cx = x + idx * (cw + gap);
+            D2D1_RECT_F cr{ cx, y, cx + cw, y + cardH };
+            FillRR(cr, 8.0f, C(0xFFFFFF, 0.048f));
+            StrokeRR(cr, 8.0f, C(0xFFFFFF, 0.08f));
 
-void InitWebView(HWND hwnd)
-{
-    wchar_t localAppData[MAX_PATH]{};
-    std::wstring userDataDir;
-    if (GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH) > 0) {
-        userDataDir = std::wstring(localAppData) + L"\\Pryslo\\WebView2";
-    }
+            D2D1_RECT_F tr{ cx + 1.0f, y + 1.0f, cx + cw - 1.0f, y + thumbH };
+            ID2D1Bitmap1* bmp = isLock ? m_lockPreview.Bitmap() : m_deskPreview.Bitmap();
+            double dim = isLock ? cfg.lock.dimOpacity : cfg.desktop.dimOpacity;
+            DrawSurfaceThumbnail(tr, bmp, dim, isLock);
 
-    CreateCoreWebView2EnvironmentWithOptions(
-        nullptr,
-        userDataDir.empty() ? nullptr : userDataDir.c_str(),
-        nullptr,
-        Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
-            [hwnd](HRESULT envHr, ICoreWebView2Environment* env) -> HRESULT {
-                if (FAILED(envHr) || !env) {
-                    MessageBoxW(hwnd, L"Microsoft Edge WebView2 Runtime is required for Pryslo Studio.",
-                        L"Pryslo Studio", MB_ICONERROR);
-                    return envHr;
+            float by = y + thumbH + 10.0f;
+            DrawTxt(isLock ? L"Lock Screen" : L"Desktop", m_fSec.Get(), { cx + 14.0f, by, cx + 115.0f, by + 22.0f }, C(0xFFFFFF));
+
+            std::wstring pill = isLock
+                ? (cfg.lock.enabled ? (m_state.lockAttached ? L"Attached" : L"Armed") : L"Off")
+                : (m_state.desktopPid ? L"Playing" : (cfg.desktop.enabled ? L"Stopped" : L"Off"));
+            bool pOk = isLock ? cfg.lock.enabled : (m_state.desktopPid != 0);
+            FillRR({ cx + 118.0f, by + 2.0f, cx + 184.0f, by + 20.0f }, 9.0f, pOk ? C(0x30D158, 0.16f) : C(0xFFFFFF, 0.07f));
+            DrawTxt(pill, m_fSub.Get(), { cx + 118.0f, by + 2.0f, cx + 184.0f, by + 20.0f }, pOk ? C(0x30D158) : C(0xFFFFFF, 0.56f), DWRITE_TEXT_ALIGNMENT_CENTER);
+
+            bool swOn = isLock ? cfg.lock.enabled : (cfg.desktop.enabled || cfg.desktopExtra.syncWithLock);
+            DrawSwitch(cx + cw - 54.0f, by + 1.0f, swOn, [this, isLock](bool val) {
+                if (isLock) m_state.config.lock.enabled = val;
+                else {
+                    m_state.config.desktop.enabled = val;
+                    if (!val) m_state.config.desktopExtra.syncWithLock = false;
                 }
-                g_env = env;
-                env->CreateCoreWebView2Controller(hwnd,
-                    Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-                        [hwnd](HRESULT ctrlHr, ICoreWebView2Controller* ctrl) -> HRESULT {
-                            if (FAILED(ctrlHr) || !ctrl) return ctrlHr;
-                            g_ctrl = ctrl;
-                            ctrl->get_CoreWebView2(&g_wv);
+                QueueSave(true);
+            });
 
-                            ComPtr<ICoreWebView2Controller2> ctrl2;
-                            if (SUCCEEDED(ctrl->QueryInterface(IID_PPV_ARGS(&ctrl2)))) {
-                                COREWEBVIEW2_COLOR bg{ 0, 0, 0, 0 };
-                                ctrl2->put_DefaultBackgroundColor(bg);
-                            }
-                            ComPtr<ICoreWebView2Controller4> ctrl4;
-                            if (SUCCEEDED(ctrl->QueryInterface(IID_PPV_ARGS(&ctrl4)))) {
-                                ctrl4->put_AllowExternalDrop(TRUE);
-                            }
-
-                            ComPtr<ICoreWebView2Settings> settings;
-                            if (SUCCEEDED(g_wv->get_Settings(&settings))) {
-                                settings->put_AreDefaultContextMenusEnabled(FALSE);
-                                settings->put_IsStatusBarEnabled(FALSE);
-                                settings->put_AreDevToolsEnabled(FALSE);
-                            }
-
-                            g_wv->AddWebResourceRequestedFilter(
-                                L"https://media.pryslo.local/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
-
-                            EventRegistrationToken reqTok{};
-                            g_wv->add_WebResourceRequested(
-                                Callback<ICoreWebView2WebResourceRequestedEventHandler>(
-                                    [](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
-                                        HandleMediaStreamRequest(args);
-                                        return S_OK;
-                                    }).Get(), &reqTok);
-
-                            EventRegistrationToken msgTok{};
-                            g_wv->add_WebMessageReceived(
-                                Callback<ICoreWebView2WebMessageReceivedEventHandler>(
-                                    [](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
-                                        std::wstring droppedPath;
-                                        ComPtr<ICoreWebView2WebMessageReceivedEventArgs2> args2;
-                                        if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(&args2)))) {
-                                            ComPtr<ICoreWebView2ObjectCollectionView> coll;
-                                            if (SUCCEEDED(args2->get_AdditionalObjects(&coll)) && coll) {
-                                                UINT32 count = 0;
-                                                if (SUCCEEDED(coll->get_Count(&count)) && count > 0) {
-                                                    ComPtr<IUnknown> unk;
-                                                    if (SUCCEEDED(coll->GetValueAtIndex(0, &unk)) && unk) {
-                                                        PWSTR pRaw = nullptr;
-                                                        ComPtr<ICoreWebView2File> wvFile;
-                                                        ComPtr<ICoreWebView2FileSystemHandle> fsHandle;
-                                                        if (SUCCEEDED(unk.As(&wvFile)) && SUCCEEDED(wvFile->get_Path(&pRaw)) && pRaw) {
-                                                            droppedPath = pRaw;
-                                                            CoTaskMemFree(pRaw);
-                                                        } else if (SUCCEEDED(unk.As(&fsHandle)) && SUCCEEDED(fsHandle->get_Path(&pRaw)) && pRaw) {
-                                                            droppedPath = pRaw;
-                                                            CoTaskMemFree(pRaw);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        PWSTR jsonW = nullptr;
-                                        if (SUCCEEDED(args->get_WebMessageAsJson(&jsonW)) && jsonW) {
-                                            HandleWebMessage(jsonW, droppedPath);
-                                            CoTaskMemFree(jsonW);
-                                        }
-                                        return S_OK;
-                                    }).Get(), &msgTok);
-
-                            ResizeWebView();
-                            std::wstring html = Pryslo::detail::Utf8ToWide(LoadEmbeddedUiHtml());
-                            g_wv->NavigateToString(html.c_str());
-                            return S_OK;
-                        }).Get());
-                return S_OK;
-            }).Get());
-}
-
-LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
-{
-    switch (msg) {
-    case WM_NCCALCSIZE:
-        if (wParam == TRUE && lParam) {
-            auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
-            UINT dpi = GetDpiForWindow(hwnd);
-            int frameX = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
-            int frameY = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
-            params->rgrc[0].left += frameX;
-            params->rgrc[0].right -= frameX;
-            params->rgrc[0].bottom -= frameY;
-            if (IsZoomed(hwnd)) {
-                params->rgrc[0].top += frameY;
+            std::wstring srcTxt;
+            if (isLock) {
+                srcTxt = (cfg.lock.sourceMode == L"folder")
+                    ? (L"Folder: " + StudioState::BaseName(cfg.lock.folderPath))
+                    : (cfg.lock.videoPath.empty() ? L"No video selected" : StudioState::BaseName(cfg.lock.videoPath));
+            } else if (cfg.desktopExtra.syncWithLock) {
+                srcTxt = L"Mirroring Lock Screen";
+            } else {
+                srcTxt = (cfg.desktop.sourceMode == L"folder")
+                    ? (L"Folder: " + StudioState::BaseName(cfg.desktop.folderPath))
+                    : (cfg.desktop.videoPath.empty() ? L"No video selected" : StudioState::BaseName(cfg.desktop.videoPath));
             }
+            DrawTxt(srcTxt, m_fSub.Get(), { cx + 14.0f, by + 26.0f, cx + cw - 14.0f, by + 44.0f }, C(0xFFFFFF, 0.58f));
+
+            float btnY = by + 50.0f;
+            const wchar_t* tgt = isLock ? L"lock" : L"desktop";
+            if (!isLock && cfg.desktopExtra.syncWithLock) {
+                DrawButton({ cx + 14.0f, btnY, cx + 148.0f, btnY + 26.0f }, L"Use separate video", false, false, [this]() {
+                    m_state.config.desktopExtra.syncWithLock = false;
+                    m_state.config.desktop.enabled = true;
+                    QueueSave(true);
+                });
+            } else {
+                DrawButton({ cx + 14.0f, btnY, cx + 120.0f, btnY + 26.0f }, L"Choose Video...", true, false, [this, tgt]() {
+                    std::wstring p = StudioState::ShowOpenDialog(m_hwnd, false);
+                    if (!p.empty()) { ShowToast(m_state.ApplyTarget(tgt, p)); SyncPreviews(); Invalidate(); }
+                });
+                DrawButton({ cx + 126.0f, btnY, cx + 194.0f, btnY + 26.0f }, L"Folder...", false, false, [this, tgt]() {
+                    std::wstring p = StudioState::ShowOpenDialog(m_hwnd, true);
+                    if (!p.empty()) { ShowToast(m_state.ApplyTarget(tgt, p)); SyncPreviews(); Invalidate(); }
+                });
+                bool hasSrc = isLock ? !m_state.lockPreviewPath.empty() : !m_state.desktopPreviewPath.empty();
+                if (hasSrc) {
+                    DrawButton({ cx + 200.0f, btnY, cx + 254.0f, btnY + 26.0f }, L"Clear", false, true, [this, isLock]() {
+                        auto& sf = isLock ? m_state.config.lock : m_state.config.desktop;
+                        sf.enabled = false; sf.videoPath.clear(); sf.folderPath.clear();
+                        if (!isLock) m_state.config.desktopExtra.syncWithLock = false;
+                        QueueSave(true);
+                        ShowToast(isLock ? L"Cleared Lock Screen." : L"Cleared Desktop.");
+                    });
+                }
+            }
+            D2D1_RECT_F lnk{ cx + cw - 92.0f, btnY, cx + cw - 12.0f, btnY + 26.0f };
+            AddHit(lnk, [this, idx]() {
+                m_tab = TabId::Customize; m_customTarget = idx; m_scrollY = 0.0f; SyncPreviews(); Invalidate();
+            });
+            DrawTxt(L"Customize ->", m_fSub.Get(), lnk, C(0x5AB0FF), DWRITE_TEXT_ALIGNMENT_TRAILING);
+        }
+        y += cardH + 12.0f;
+
+        std::vector<RowSpec> quick = {
+            { L"\uE8B9", L"Apply same wallpaper to both", L"Pick one video or folder (or drag & drop anywhere)", L"", L"", false, false,
+                [this](D2D1_RECT_F rr) {
+                    DrawButton({ rr.right - 154.0f, rr.top + 5.0f, rr.right - 74.0f, rr.top + 31.0f }, L"Video...", true, false, [this]() {
+                        std::wstring p = StudioState::ShowOpenDialog(m_hwnd, false);
+                        if (!p.empty()) { ShowToast(m_state.ApplyTarget(L"both", p)); SyncPreviews(); Invalidate(); }
+                    });
+                    DrawButton({ rr.right - 68.0f, rr.top + 5.0f, rr.right, rr.top + 31.0f }, L"Folder...", false, false, [this]() {
+                        std::wstring p = StudioState::ShowOpenDialog(m_hwnd, true);
+                        if (!p.empty()) { ShowToast(m_state.ApplyTarget(L"both", p)); SyncPreviews(); Invalidate(); }
+                    });
+                } },
+            { L"\uE895", L"Mirror Lock Screen on Desktop", L"Keep Desktop automatically synced with Lock Screen", L"", L"", false, false,
+                [this](D2D1_RECT_F rr) {
+                    DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, m_state.config.desktopExtra.syncWithLock, [this](bool on) {
+                        m_state.config.desktopExtra.syncWithLock = on;
+                        if (on) m_state.config.desktop.enabled = true;
+                        QueueSave(true);
+                    });
+                } }
+        };
+        if (m_state.desktopPid) {
+            quick.push_back({ L"\uE768", L"Live playback controls", L"Pause, resume, or skip to next playlist video", L"", L"", true, false,
+                [this](D2D1_RECT_F rr) {
+                    DrawButton({ rr.right - 196.0f, rr.top + 5.0f, rr.right - 94.0f, rr.top + 31.0f }, L"Pause / Play", false, false, [this]() {
+                        if (HWND h = FindWindowW(Pryslo::kDesktopMsgClass, nullptr)) PostMessageW(h, Pryslo::WM_PRYSLO_PAUSE_TOGGLE, 0, 0);
+                        ShowToast(L"Toggled playback.");
+                    });
+                    DrawButton({ rr.right - 88.0f, rr.top + 5.0f, rr.right, rr.top + 31.0f }, L"Next Video", false, false, [this]() {
+                        if (HWND h = FindWindowW(Pryslo::kDesktopMsgClass, nullptr)) PostMessageW(h, Pryslo::WM_PRYSLO_NEXT_TRACK, 0, 0);
+                        ShowToast(L"Switched to next video.");
+                    });
+                } });
+        }
+        y += DrawRowsGrid(x, y, w, quick);
+
+        if (!m_state.library.empty()) {
+            y += 10.0f;
+            DrawTxt(L"Your Videos", m_fSec.Get(), { x + 4.0f, y, x + 200.0f, y + 24.0f }, C(0xFFFFFF, 0.9f));
+            D2D1_RECT_F allLnk{ x + w - 120.0f, y, x + w, y + 24.0f };
+            AddHit(allLnk, [this]() { m_tab = TabId::Library; m_scrollY = 0.0f; SyncPreviews(); Invalidate(); });
+            DrawTxt(L"View all ->", m_fSub.Get(), allLnk, C(0x5AB0FF), DWRITE_TEXT_ALIGNMENT_TRAILING);
+            y += 28.0f;
+            y = RenderLibraryGrid(x, y, w, 4);
+        }
+        return y;
+    }
+
+    float RenderCustomizePage(float x, float y, float w)
+    {
+        bool isDesk = (m_customTarget == 1);
+        auto& s = isDesk ? m_state.config.desktop : m_state.config.lock;
+        std::wstring src = isDesk ? m_state.desktopPreviewPath : m_state.lockPreviewPath;
+
+        D2D1_RECT_F br{ x, y, x + w, y + 98.0f };
+        FillRR(br, 6.0f, C(0xFFFFFF, 0.048f));
+        StrokeRR(br, 6.0f, C(0xFFFFFF, 0.072f));
+        DrawSurfaceThumbnail({ x + 12.0f, y + 10.0f, x + 156.0f, y + 88.0f },
+            isDesk ? m_deskPreview.Bitmap() : m_lockPreview.Bitmap(), s.dimOpacity, !isDesk);
+        DrawTxt(isDesk ? L"Desktop Appearance" : L"Lock Screen Appearance", m_fSec.Get(), { x + 170.0f, y + 22.0f, x + w - 14.0f, y + 44.0f }, C(0xFFFFFF));
+        DrawTxt(src.empty() ? L"No video selected — choose one on Wallpapers to preview live." : (L"Previewing: " + StudioState::BaseName(src)),
+            m_fSub.Get(), { x + 170.0f, y + 46.0f, x + w - 14.0f, y + 66.0f }, C(0xFFFFFF, 0.56f));
+        y += 110.0f;
+
+        auto rows = BuildCustomizeRows(isDesk);
+        std::vector<RowSpec> vis(rows.begin(), rows.begin() + 4);
+        std::vector<RowSpec> perf(rows.begin() + 4, isDesk ? rows.begin() + 11 : rows.end());
+        DrawTxt(L"Visuals & Audio", m_fSec.Get(), { x + 4.0f, y, x + w, y + 24.0f }, C(0xFFFFFF, 0.9f));
+        y += 28.0f + DrawRowsGrid(x, y + 28.0f, w, vis) + 10.0f;
+        DrawTxt(L"Performance & Playback", m_fSec.Get(), { x + 4.0f, y, x + w, y + 24.0f }, C(0xFFFFFF, 0.9f));
+        y += 28.0f + DrawRowsGrid(x, y + 28.0f, w, perf) + 10.0f;
+        if (isDesk && rows.size() > 11) {
+            std::vector<RowSpec> fx(rows.begin() + 11, rows.end());
+            DrawTxt(L"Desktop Effects & Widgets", m_fSec.Get(), { x + 4.0f, y, x + w, y + 24.0f }, C(0xFFFFFF, 0.9f));
+            y += 28.0f + DrawRowsGrid(x, y + 28.0f, w, fx);
+        }
+        return y;
+    }
+
+    float RenderLibraryGrid(float x, float y, float w, size_t maxItems)
+    {
+        std::vector<LibraryItem> items;
+        std::wstring q = m_libFilter;
+        std::transform(q.begin(), q.end(), q.begin(), ::towlower);
+        for (auto const& it : m_state.library) {
+            if (!q.empty() && maxItems == 0) {
+                std::wstring nm = it.name;
+                std::transform(nm.begin(), nm.end(), nm.begin(), ::towlower);
+                if (nm.find(q) == std::wstring::npos) continue;
+            }
+            items.push_back(it);
+            if (maxItems > 0 && items.size() >= maxItems) break;
+        }
+        if (items.empty()) {
+            DrawTxt(L"No .mp4 / .mkv / .webm videos found.", m_fSub.Get(), { x + 4.0f, y, x + w, y + 26.0f }, C(0xFFFFFF, 0.56f));
+            return y + 32.0f;
+        }
+        int cols = std::max(1, static_cast<int>((w + 8.0f) / 225.0f));
+        float gap = 8.0f;
+        float cw = (w - gap * (cols - 1)) / static_cast<float>(cols);
+        float th = cw * 9.0f / 16.0f;
+        float ch = th + 66.0f;
+        for (size_t i = 0; i < items.size(); ++i) {
+            int col = static_cast<int>(i % cols);
+            int row = static_cast<int>(i / cols);
+            float cx = x + col * (cw + gap);
+            float cy = y + row * (ch + gap);
+            FillRR({ cx, cy, cx + cw, cy + ch }, 6.0f, C(0xFFFFFF, 0.048f));
+            StrokeRR({ cx, cy, cx + cw, cy + ch }, 6.0f, C(0xFFFFFF, 0.072f));
+
+            D2D1_RECT_F tr{ cx + 1.0f, cy + 1.0f, cx + cw - 1.0f, cy + th };
+            FillRR(tr, 4.0f, C(0x09090B));
+            if (ID2D1Bitmap1* tb = m_thumbs.Get(items[i].path)) {
+                m_d2dCtx->PushAxisAlignedClip(tr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                m_d2dCtx->DrawBitmap(tb, tr, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                m_d2dCtx->PopAxisAlignedClip();
+            }
+            DrawTxt(items[i].name, m_fSub.Get(), { cx + 8.0f, cy + th + 6.0f, cx + cw - 8.0f, cy + th + 24.0f }, C(0xFFFFFF, 0.92f));
+
+            std::wstring p = items[i].path;
+            float by = cy + th + 30.0f;
+            float bw = (cw - 26.0f) / 3.0f;
+            DrawButton({ cx + 8.0f, by, cx + 8.0f + bw, by + 24.0f }, L"Lock", false, false, [this, p]() { ShowToast(m_state.ApplyTarget(L"lock", p)); SyncPreviews(); Invalidate(); });
+            DrawButton({ cx + 13.0f + bw, by, cx + 13.0f + bw * 2.0f, by + 24.0f }, L"Desktop", false, false, [this, p]() { ShowToast(m_state.ApplyTarget(L"desktop", p)); SyncPreviews(); Invalidate(); });
+            DrawButton({ cx + 18.0f + bw * 2.0f, by, cx + cw - 8.0f, by + 24.0f }, L"Both", true, false, [this, p]() { ShowToast(m_state.ApplyTarget(L"both", p)); SyncPreviews(); Invalidate(); });
+        }
+        int totalRows = static_cast<int>((items.size() + cols - 1) / cols);
+        return y + totalRows * (ch + gap);
+    }
+
+    float RenderLibraryPage(float x, float y, float w)
+    {
+        DrawTextBox({ x, y, x + 240.0f, y + 30.0f }, m_libFilter, L"Filter videos by name...", FocusField::LibFilter, true);
+        DrawButton({ x + w - 124.0f, y, x + w, y + 30.0f }, L"Import Video...", true, false, [this]() {
+            std::wstring p = StudioState::ShowOpenDialog(m_hwnd, false);
+            if (!p.empty()) { ShowToast(m_state.ApplyTarget(L"both", p)); SyncPreviews(); Invalidate(); }
+        });
+        return RenderLibraryGrid(x, y + 40.0f, w, 0);
+    }
+
+    float RenderMonitorsPage(float x, float y, float w)
+    {
+        for (size_t i = 0; i < m_state.monitors.size(); ++i) {
+            auto const& m = m_state.monitors[i];
+            auto it = m_state.config.desktopExtra.monitorVideos.find(m.device);
+            std::wstring mapped = (it != m_state.config.desktopExtra.monitorVideos.end()) ? it->second : L"";
+            std::wstring eff = mapped.empty() ? m_state.desktopPreviewPath : mapped;
+            D2D1_RECT_F cr{ x, y, x + w, y + 76.0f };
+            FillRR(cr, 6.0f, C(0xFFFFFF, 0.048f));
+            StrokeRR(cr, 6.0f, C(0xFFFFFF, 0.072f));
+            D2D1_RECT_F tr{ x + 12.0f, y + 8.0f, x + 120.0f, y + 68.0f };
+            FillRR(tr, 4.0f, C(0x09090B));
+            if (ID2D1Bitmap1* tb = m_thumbs.Get(eff)) m_d2dCtx->DrawBitmap(tb, tr, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+
+            wchar_t nm[128]{};
+            swprintf_s(nm, L"Display %zu (%ldx%ld)%s", i + 1, m.width, m.height, m.primary ? L" · Primary" : L"");
+            DrawTxt(nm, m_fBody.Get(), { x + 132.0f, y + 16.0f, x + w - 210.0f, y + 36.0f }, C(0xFFFFFF));
+            DrawTxt(mapped.empty() ? L"Using shared Desktop wallpaper" : (L"Custom: " + StudioState::BaseName(mapped)),
+                m_fSub.Get(), { x + 132.0f, y + 38.0f, x + w - 210.0f, y + 58.0f }, C(0xFFFFFF, 0.56f));
+            std::wstring dev = m.device;
+            DrawButton({ x + w - 202.0f, y + 24.0f, x + w - 98.0f, y + 52.0f }, L"Assign Video...", true, false, [this, dev]() {
+                std::wstring p = StudioState::ShowOpenDialog(m_hwnd, false);
+                if (!p.empty()) { ShowToast(m_state.ApplyTarget(L"monitor", p, dev)); Invalidate(); }
+            });
+            DrawButton({ x + w - 92.0f, y + 24.0f, x + w - 12.0f, y + 52.0f }, L"Use Shared", false, false, [this, dev]() {
+                m_state.config.desktopExtra.monitorVideos.erase(dev); QueueSave(true); ShowToast(L"Reset display to shared.");
+            });
+            y += 80.0f;
+        }
+        DrawTxt(L"Per-monitor overrides take precedence over Virtual Desktop assignments.", m_fSub.Get(), { x + 4.0f, y + 2.0f, x + w, y + 22.0f }, C(0xFFFFFF, 0.56f));
+        y += 32.0f;
+        DrawTxt(L"Windows Virtual Desktops", m_fSec.Get(), { x + 4.0f, y, x + w, y + 24.0f }, C(0xFFFFFF, 0.9f));
+        y += 28.0f;
+        for (auto const& vd : m_state.virtualDesktops) {
+            auto it = m_state.config.desktopExtra.virtualDesktopVideos.find(vd.id);
+            std::wstring mapped = (it != m_state.config.desktopExtra.virtualDesktopVideos.end()) ? it->second : L"";
+            std::wstring eff = mapped.empty() ? m_state.desktopPreviewPath : mapped;
+            D2D1_RECT_F cr{ x, y, x + w, y + 76.0f };
+            FillRR(cr, 6.0f, C(0xFFFFFF, 0.048f));
+            StrokeRR(cr, 6.0f, C(0xFFFFFF, 0.072f));
+            D2D1_RECT_F tr{ x + 12.0f, y + 8.0f, x + 120.0f, y + 68.0f };
+            FillRR(tr, 4.0f, C(0x09090B));
+            if (ID2D1Bitmap1* tb = m_thumbs.Get(eff)) m_d2dCtx->DrawBitmap(tb, tr, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            std::wstring title = vd.name + (vd.active ? L"  [Active]" : L"");
+            DrawTxt(title, m_fBody.Get(), { x + 132.0f, y + 16.0f, x + w - 210.0f, y + 36.0f }, C(0xFFFFFF));
+            DrawTxt(mapped.empty() ? L"Using shared Desktop wallpaper" : (L"Custom: " + StudioState::BaseName(mapped)),
+                m_fSub.Get(), { x + 132.0f, y + 38.0f, x + w - 210.0f, y + 58.0f }, C(0xFFFFFF, 0.56f));
+            std::wstring vdid = vd.id;
+            DrawButton({ x + w - 202.0f, y + 24.0f, x + w - 98.0f, y + 52.0f }, L"Assign Video...", true, false, [this, vdid]() {
+                std::wstring p = StudioState::ShowOpenDialog(m_hwnd, false);
+                if (!p.empty()) { ShowToast(m_state.ApplyTarget(L"vdesktop", p, vdid)); Invalidate(); }
+            });
+            DrawButton({ x + w - 92.0f, y + 24.0f, x + w - 12.0f, y + 52.0f }, L"Use Shared", false, false, [this, vdid]() {
+                m_state.config.desktopExtra.virtualDesktopVideos.erase(vdid); QueueSave(true); ShowToast(L"Reset Virtual Desktop.");
+            });
+            y += 80.0f;
+        }
+        return y;
+    }
+
+    float RenderPowerPage(float x, float y, float w)
+    {
+        auto rows = BuildPowerRows();
+        std::vector<RowSpec> occ(rows.begin(), rows.begin() + 4);
+        std::vector<RowSpec> bat(rows.begin() + 4, rows.begin() + 8);
+        std::vector<RowSpec> oled(rows.begin() + 8, rows.end());
+        DrawTxt(L"App & window auto-pause", m_fSec.Get(), { x + 4.0f, y, x + w, y + 24.0f }, C(0xFFFFFF, 0.9f));
+        y += 28.0f + DrawRowsGrid(x, y + 28.0f, w, occ) + 10.0f;
+        DrawTxt(L"Battery & laptop", m_fSec.Get(), { x + 4.0f, y, x + w, y + 24.0f }, C(0xFFFFFF, 0.9f));
+        y += 28.0f + DrawRowsGrid(x, y + 28.0f, w, bat) + 10.0f;
+        DrawTxt(L"OLED burn-in protection", m_fSec.Get(), { x + 4.0f, y, x + w, y + 24.0f }, C(0xFFFFFF, 0.9f));
+        y += 28.0f + DrawRowsGrid(x, y + 28.0f, w, oled);
+        return y;
+    }
+
+    float RenderSystemPage(float x, float y, float w)
+    {
+        DrawTxt(L"Windows service & engine", m_fSec.Get(), { x + 4.0f, y, x + w, y + 24.0f }, C(0xFFFFFF, 0.9f));
+        y += 28.0f + DrawRowsGrid(x, y + 28.0f, w, BuildSystemRows()) + 12.0f;
+        DrawTxt(L"About Pryslo · v1.0.0 MIT", m_fSec.Get(), { x + 4.0f, y, x + w, y + 24.0f }, C(0xFFFFFF, 0.9f));
+        std::vector<RowSpec> about = {
+            { L"\uE72E", L"Safe Lock Screen integration", L"Targets LockApp.exe via documented XAML Visual Tree diagnostics without touching LogonUI.exe.", L"", L"", true },
+            { L"\uE950", L"Pure native C++20 runtime", L"Direct3D 11, Direct2D, DirectComposition, and IMFMediaEngine with zero WebView2 or Chromium overhead.", L"", L"", true },
+            { L"\uE8B7", L"Configuration file", L"C:\\ProgramData\\Pryslo\\config.json", L"", L"", true }
+        };
+        return y + 28.0f + DrawRowsGrid(x, y + 28.0f, w, about, true);
+    }
+
+    float RenderLogsPage(float x, float y, float w)
+    {
+        DrawSeg(x + 260.0f, y, {{L"payload.log",0},{L"desktop.log",1},{L"service.log",2}}, m_activeLog, [this](int v) {
+            m_activeLog = v; Invalidate();
+        });
+        const std::wstring& txt = (m_activeLog == 0) ? m_state.logPayload : (m_activeLog == 1 ? m_state.logDesktop : m_state.logService);
+        DrawButton({ x + w - 134.0f, y, x + w - 72.0f, y + 26.0f }, L"Copy", false, false, [this, &txt]() {
+            if (OpenClipboard(m_hwnd)) {
+                EmptyClipboard();
+                HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, (txt.size() + 1) * sizeof(wchar_t));
+                if (hg) {
+                    memcpy(GlobalLock(hg), txt.c_str(), (txt.size() + 1) * sizeof(wchar_t));
+                    GlobalUnlock(hg);
+                    SetClipboardData(CF_UNICODETEXT, hg);
+                }
+                CloseClipboard();
+                ShowToast(L"Log copied to clipboard.");
+            }
+        });
+        DrawButton({ x + w - 66.0f, y, x + w, y + 26.0f }, L"Refresh", false, false, [this]() {
+            m_state.RefreshLogs(); ShowToast(L"Logs refreshed."); Invalidate();
+        });
+        y += 38.0f;
+        D2D1_RECT_F lr{ x, y, x + w, y + 430.0f };
+        FillRR(lr, 6.0f, C(0x0A0A0C, 0.65f));
+        StrokeRR(lr, 6.0f, C(0xFFFFFF, 0.072f));
+        DrawTxt(txt, m_fMono.Get(), { lr.left + 12.0f, lr.top + 10.0f, lr.right - 12.0f, lr.bottom - 10.0f },
+            C(0xFFFFFF, 0.82f), DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
+        return y + 436.0f;
+    }
+
+    static LRESULT CALLBACK WndProcStatic(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+    {
+        if (msg == WM_NCCREATE) {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+            g_app = reinterpret_cast<StudioApp*>(cs->lpCreateParams);
+            if (g_app) g_app->m_hwnd = hwnd;
+        }
+        return g_app ? g_app->WndProc(hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    LRESULT WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+    {
+        switch (msg) {
+        case WM_NCCALCSIZE:
+            if (wParam == TRUE && lParam) {
+                auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
+                UINT dpi = GetDpiForWindow(hwnd);
+                int fx = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                int fy = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                params->rgrc[0].left += fx;
+                params->rgrc[0].right -= fx;
+                params->rgrc[0].bottom -= fy;
+                if (IsZoomed(hwnd)) params->rgrc[0].top += fy;
+                return 0;
+            }
+            break;
+        case WM_NCHITTEST: {
+            POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            ScreenToClient(hwnd, &pt);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            if (!IsZoomed(hwnd)) {
+                int b = 6;
+                if (pt.y < b && pt.x < b) return HTTOPLEFT;
+                if (pt.y < b && pt.x >= rc.right - b) return HTTOPRIGHT;
+                if (pt.y >= rc.bottom - b && pt.x < b) return HTBOTTOMLEFT;
+                if (pt.y >= rc.bottom - b && pt.x >= rc.right - b) return HTBOTTOMRIGHT;
+                if (pt.y < b) return HTTOP;
+                if (pt.y >= rc.bottom - b) return HTBOTTOM;
+                if (pt.x < b) return HTLEFT;
+                if (pt.x >= rc.right - b) return HTRIGHT;
+            }
+            float dx = pt.x * 96.0f / m_dpi;
+            float dy = pt.y * 96.0f / m_dpi;
+            if (dy < 36.0f && dx < ClientDipW() - 138.0f) return HTCAPTION;
+            return HTCLIENT;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            BeginPaint(hwnd, &ps);
+            Render();
+            EndPaint(hwnd, &ps);
             return 0;
         }
-        break;
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_SIZE:
-        ResizeWebView();
-        SendWinStateToUi(GetActiveWindow() == hwnd);
-        return 0;
-    case WM_ACTIVATE:
-        SendWinStateToUi(LOWORD(wParam) != WA_INACTIVE);
-        return 0;
-    case WM_APP + 201: {
-        std::wstring* outMsg = reinterpret_cast<std::wstring*>(lParam);
-        SendStateToUi();
-        if (outMsg) {
-            if (!outMsg->empty()) SendToastToUi(*outMsg);
-            delete outMsg;
+        case WM_SIZE:
+            ResizeSwapChain(LOWORD(lParam), HIWORD(lParam));
+            return 0;
+        case WM_ACTIVATE:
+            m_winActive = (LOWORD(wParam) != WA_INACTIVE);
+            SyncPreviews();
+            Invalidate();
+            return 0;
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+            mmi->ptMinTrackSize.x = 860;
+            mmi->ptMinTrackSize.y = 580;
+            return 0;
         }
-        return 0;
-    }
-    case WM_GETMINMAXINFO: {
-        auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
-        mmi->ptMinTrackSize.x = 860;
-        mmi->ptMinTrackSize.y = 580;
-        return 0;
-    }
-    case WM_DESTROY:
-        if (g_ctrl) {
-            g_ctrl->Close();
-            g_ctrl.Reset();
+        case WM_MOUSEMOVE: {
+            float dx = GET_X_LPARAM(lParam) * 96.0f / m_dpi;
+            float dy = GET_Y_LPARAM(lParam) * 96.0f / m_dpi;
+            if (m_dragHitId != 0) {
+                for (auto const& h : m_hits) {
+                    if (h.id == m_dragHitId && h.onDrag) { h.onDrag(dx); Invalidate(); break; }
+                }
+                return 0;
+            }
+            int nextHover = 0;
+            for (int i = static_cast<int>(m_hits.size()) - 1; i >= 0; --i) {
+                auto const& r = m_hits[i].rect;
+                if (dx >= r.left && dx <= r.right && dy >= r.top && dy <= r.bottom) {
+                    nextHover = m_hits[i].id;
+                    break;
+                }
+            }
+            if (nextHover != m_hoverHit) { m_hoverHit = nextHover; Invalidate(); }
+            return 0;
         }
-        g_wv.Reset();
-        g_env.Reset();
-        PostQuitMessage(0);
-        return 0;
-    default:
+        case WM_LBUTTONDOWN: {
+            float dx = GET_X_LPARAM(lParam) * 96.0f / m_dpi;
+            float dy = GET_Y_LPARAM(lParam) * 96.0f / m_dpi;
+            bool hitText = false;
+            for (int i = static_cast<int>(m_hits.size()) - 1; i >= 0; --i) {
+                auto const& h = m_hits[i];
+                if (dx >= h.rect.left && dx <= h.rect.right && dy >= h.rect.top && dy <= h.rect.bottom) {
+                    if (h.isSlider && h.onDrag) {
+                        m_dragHitId = h.id;
+                        SetCapture(hwnd);
+                        h.onDrag(dx);
+                        Invalidate();
+                        return 0;
+                    }
+                    if (h.onClick) {
+                        hitText = h.isText;
+                        h.onClick();
+                        if (!hitText) m_focus = FocusField::None;
+                        Invalidate();
+                        return 0;
+                    }
+                }
+            }
+            if (m_focus != FocusField::None) { m_focus = FocusField::None; Invalidate(); }
+            return 0;
+        }
+        case WM_LBUTTONUP:
+            if (m_dragHitId != 0) {
+                m_dragHitId = 0;
+                ReleaseCapture();
+            }
+            return 0;
+        case WM_MOUSEWHEEL: {
+            int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            m_scrollY = std::clamp(m_scrollY - static_cast<float>(delta) * 0.45f, 0.0f, m_maxScrollY);
+            Invalidate();
+            return 0;
+        }
+        case WM_CHAR: {
+            if (m_focus == FocusField::None) return 0;
+            wchar_t ch = static_cast<wchar_t>(wParam);
+            std::wstring* targetStr = nullptr;
+            if (m_focus == FocusField::Search) targetStr = &m_searchQuery;
+            else if (m_focus == FocusField::LibFilter) targetStr = &m_libFilter;
+            else if (m_focus == FocusField::PauseApps) targetStr = &m_state.config.desktopExtra.pauseApps;
+            else if (m_focus == FocusField::TrimStart) targetStr = &m_trimStartStr;
+            else if (m_focus == FocusField::TrimEnd) targetStr = &m_trimEndStr;
+            if (!targetStr) return 0;
+
+            if (ch == L'\b') {
+                if (!targetStr->empty()) targetStr->pop_back();
+            } else if (ch == L'\r') {
+                if (m_focus == FocusField::TrimStart || m_focus == FocusField::TrimEnd) {
+                    auto& s = (m_customTarget == 1) ? m_state.config.desktop : m_state.config.lock;
+                    s.trimStartSec = std::max(0.0, _wtof(m_trimStartStr.c_str()));
+                    s.trimEndSec = std::max(0.0, _wtof(m_trimEndStr.c_str()));
+                    QueueSave(true);
+                } else if (m_focus == FocusField::PauseApps) {
+                    QueueSave(true);
+                }
+                m_focus = FocusField::None;
+            } else if (ch == 27) {
+                m_focus = FocusField::None;
+            } else if (ch >= 32) {
+                targetStr->push_back(ch);
+            }
+            if (m_focus == FocusField::PauseApps) QueueSave(false);
+            if (m_focus == FocusField::Search) SyncPreviews();
+            Invalidate();
+            return 0;
+        }
+        case WM_TIMER:
+            if (wParam == kTimerPreview) {
+                bool dirty = m_lockPreview.Tick();
+                dirty = m_deskPreview.Tick() || dirty;
+                if (dirty) Invalidate();
+            } else if (wParam == kTimerSave) {
+                KillTimer(hwnd, kTimerSave);
+                m_state.SaveAndNotify();
+                SyncPreviews();
+                Invalidate();
+            } else if (wParam == kTimerToast) {
+                KillTimer(hwnd, kTimerToast);
+                m_toastVisible = false;
+                Invalidate();
+            } else if (wParam == kTimerTrim) {
+                KillTimer(hwnd, kTimerTrim);
+                if (m_d3dDev) {
+                    ComPtr<IDXGIDevice3> dxgi3;
+                    if (SUCCEEDED(m_d3dDev.As(&dxgi3))) dxgi3->Trim();
+                }
+                SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+            }
+            return 0;
+        case ThumbnailCache::kMsgThumbReady:
+            Invalidate();
+            return 0;
+        case kMsgAsyncDone: {
+            auto* outMsg = reinterpret_cast<std::wstring*>(lParam);
+            m_state.Refresh(false);
+            if (outMsg) {
+                if (!outMsg->empty()) ShowToast(*outMsg);
+                delete outMsg;
+            }
+            Invalidate();
+            return 0;
+        }
+        case WM_DESTROY:
+            KillTimer(hwnd, kTimerPreview);
+            KillTimer(hwnd, kTimerSave);
+            KillTimer(hwnd, kTimerToast);
+            RevokeDragDrop(hwnd);
+            m_dropTarget.Reset();
+            m_lockPreview.Shutdown();
+            m_deskPreview.Shutdown();
+            m_thumbs.Shutdown();
+            PostQuitMessage(0);
+            return 0;
+        }
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+    HINSTANCE m_hInst = nullptr;
+    HWND m_hwnd = nullptr;
+    float m_dpi = 96.0f;
+    int m_pxW = 1140, m_pxH = 760;
+    bool m_winActive = true;
+
+    ComPtr<ID3D11Device> m_d3dDev;
+    ComPtr<ID3D11DeviceContext> m_d3dCtx;
+    ComPtr<IMFDXGIDeviceManager> m_dxgiMgr;
+    ComPtr<IDXGISwapChain1> m_swapChain;
+    ComPtr<IDCompositionDevice> m_dcomp;
+    ComPtr<IDCompositionTarget> m_dcompTarget;
+    ComPtr<IDCompositionVisual> m_dcompVisual;
+    ComPtr<ID2D1Factory1> m_d2dFactory;
+    ComPtr<ID2D1Device> m_d2dDev;
+    ComPtr<ID2D1DeviceContext> m_d2dCtx;
+    ComPtr<ID2D1Bitmap1> m_targetBmp;
+    ComPtr<ID2D1SolidColorBrush> m_br;
+    ComPtr<IDWriteFactory> m_dwrite;
+    ComPtr<IDWriteTextFormat> m_fTitle, m_fSec, m_fBody, m_fSub, m_fIcon, m_fCap, m_fMono, m_fClock;
+    ComPtr<StudioDropTarget> m_dropTarget;
+
+    PrysloUi::StudioState m_state;
+    PrysloUi::VideoPreviewPlayer m_lockPreview;
+    PrysloUi::VideoPreviewPlayer m_deskPreview;
+    PrysloUi::ThumbnailCache m_thumbs;
+
+    TabId m_tab = TabId::Wallpapers;
+    int m_customTarget = 0;
+    int m_activeLog = 0;
+    float m_scrollY = 0.0f;
+    float m_maxScrollY = 0.0f;
+    FocusField m_focus = FocusField::None;
+    std::wstring m_searchQuery;
+    std::wstring m_libFilter;
+    std::wstring m_trimStartStr = L"0.0";
+    std::wstring m_trimEndStr = L"0.0";
+
+    bool m_toastVisible = false;
+    std::wstring m_toastText;
+    bool m_dragActive = false;
+    int m_dragZone = 1;
+
+    std::vector<HitZone> m_hits;
+    int m_nextHitId = 1;
+    int m_hoverHit = 0;
+    int m_dragHitId = 0;
+};
+
+HRESULT STDMETHODCALLTYPE StudioDropTarget::DragEnter(IDataObject*, DWORD, POINTL pt, DWORD* pdwEffect) {
+    if (pdwEffect) *pdwEffect = DROPEFFECT_COPY;
+    if (m_app) m_app->OnDragOverPt(pt, true);
+    return S_OK;
+}
+HRESULT STDMETHODCALLTYPE StudioDropTarget::DragOver(DWORD, POINTL pt, DWORD* pdwEffect) {
+    if (pdwEffect) *pdwEffect = DROPEFFECT_COPY;
+    if (m_app) m_app->OnDragOverPt(pt, true);
+    return S_OK;
+}
+HRESULT STDMETHODCALLTYPE StudioDropTarget::DragLeave() {
+    if (m_app) m_app->OnDragOverPt({}, false);
+    return S_OK;
+}
+HRESULT STDMETHODCALLTYPE StudioDropTarget::Drop(IDataObject* pDataObj, DWORD, POINTL pt, DWORD* pdwEffect) {
+    if (pdwEffect) *pdwEffect = DROPEFFECT_COPY;
+    std::wstring path;
+    if (ExtractDropPath(pDataObj, path) && m_app) {
+        m_app->OnDragOverPt(pt, true, path);
+    } else if (m_app) {
+        m_app->OnDragOverPt(pt, false);
+    }
+    return S_OK;
 }
 
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow)
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
 {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    OleInitialize(nullptr);
+    MFStartup(MF_VERSION);
 
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, Pryslo::kUiMutex);
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -957,59 +1730,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow)
         return 0;
     }
 
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    StudioApp app;
+    int rc = app.Init(hInst) ? app.Run() : 1;
 
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = WndProc;
-    wc.hInstance = hInst;
-    wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_PRYSLO_ICON));
-    wc.hIconSm = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_PRYSLO_ICON));
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = nullptr;
-    wc.lpszClassName = Pryslo::kUiWndClass;
-    RegisterClassExW(&wc);
-
-    RECT wa{};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    int winW = 1080;
-    int winH = 720;
-    int posX = wa.left + ((wa.right - wa.left) - winW) / 2;
-    int posY = wa.top + ((wa.bottom - wa.top) - winH) / 2;
-
-    g_hwnd = CreateWindowExW(
-        0,
-        Pryslo::kUiWndClass,
-        L"Pryslo",
-        WS_OVERLAPPEDWINDOW,
-        posX, posY, winW, winH,
-        nullptr, nullptr, hInst, nullptr);
-
-    if (!g_hwnd) {
-        CoUninitialize();
-        if (hMutex) CloseHandle(hMutex);
-        return 1;
-    }
-
-    MARGINS margins{ -1, -1, -1, -1 };
-    DwmExtendFrameIntoClientArea(g_hwnd, &margins);
-    BOOL darkMode = TRUE;
-    DwmSetWindowAttribute(g_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkMode, sizeof(darkMode));
-    DWM_SYSTEMBACKDROP_TYPE mica = DWMSBT_MAINWINDOW;
-    DwmSetWindowAttribute(g_hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &mica, sizeof(mica));
-    SetWindowPos(g_hwnd, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
-
-    ShowWindow(g_hwnd, nCmdShow ? nCmdShow : SW_SHOWNORMAL);
-    UpdateWindow(g_hwnd);
-    InitWebView(g_hwnd);
-
-    MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-
-    CoUninitialize();
+    MFShutdown();
+    OleUninitialize();
     if (hMutex) CloseHandle(hMutex);
-    return 0;
+    return rc;
 }
