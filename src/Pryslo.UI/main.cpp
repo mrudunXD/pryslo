@@ -149,8 +149,10 @@ public:
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = WndProcStatic;
         wc.hInstance = hInst;
-        wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_PRYSLO_ICON));
-        wc.hIconSm = wc.hIcon;
+        wc.hIcon = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_PRYSLO_ICON), IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+        wc.hIconSm = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_PRYSLO_ICON), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.lpszClassName = Pryslo::kUiWndClass;
         RegisterClassExW(&wc);
@@ -168,6 +170,9 @@ public:
             (sw - w) / 2, (sh - h) / 2, w, h,
             nullptr, nullptr, hInst, this);
         if (!m_hwnd) return false;
+
+        if (wc.hIcon) SendMessageW(m_hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(wc.hIcon));
+        if (wc.hIconSm) SendMessageW(m_hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(wc.hIconSm));
 
         BOOL dark = TRUE;
         DwmSetWindowAttribute(m_hwnd, 20, &dark, sizeof(dark)); // DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -264,13 +269,15 @@ private:
         }
     }
 
-    void TrimMemory()
+    void TrimMemory(bool trimWorkingSet = false)
     {
         if (m_d3dDev) {
             ComPtr<IDXGIDevice3> dxgi3;
             if (SUCCEEDED(m_d3dDev.As(&dxgi3))) dxgi3->Trim();
         }
-        SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+        if (trimWorkingSet) {
+            SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+        }
     }
 
     void SyncPreviews()
@@ -292,11 +299,12 @@ private:
         if (!deskProxy.empty()) m_deskPreview.SetSource(deskProxy, m_state.config.desktop.stretch, m_state.config.desktop.playbackSpeed);
 
         if ((showLock && !lockProxy.empty()) || (showDesk && !sameSrc && !deskProxy.empty())) {
-            SetTimer(m_hwnd, kTimerPreview, 33, nullptr);
-            SetTimer(m_hwnd, kTimerTrim, 5000, nullptr);
+            SetTimer(m_hwnd, kTimerPreview, 40, nullptr); // ~25 fps matching 24 fps proxy
+            SetTimer(m_hwnd, kTimerTrim, 2500, nullptr);   // 1-shot DXGI trim after warmup
         } else {
             KillTimer(m_hwnd, kTimerPreview);
-            TrimMemory();
+            KillTimer(m_hwnd, kTimerTrim);
+            TrimMemory(true);
         }
     }
 
@@ -1678,10 +1686,8 @@ private:
                 m_toastVisible = false;
                 Invalidate();
             } else if (wParam == kTimerTrim) {
-                TrimMemory();
-                if (!m_lockPreview.HasSource() && !m_deskPreview.HasSource()) {
-                    KillTimer(hwnd, kTimerTrim);
-                }
+                KillTimer(hwnd, kTimerTrim);
+                TrimMemory(false);
             }
             return 0;
         case ThumbnailCache::kMsgThumbReady:
