@@ -105,7 +105,7 @@ public:
             m_engine->Shutdown();
             m_engine.Reset();
         }
-        if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        if (!m_active || path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
             return;
         }
 
@@ -147,9 +147,17 @@ public:
     {
         if (m_active == active) return;
         m_active = active;
-        if (m_engine) {
-            if (active) m_engine->Play();
-            else m_engine->Pause();
+        if (!active) {
+            // Release Media Foundation decoder & file stream buffers immediately when not previewing
+            if (m_engine) {
+                m_engine->Shutdown();
+                m_engine.Reset();
+            }
+            m_hasFrame = false;
+        } else if (!m_path.empty() && !m_engine) {
+            std::wstring p = m_path;
+            m_path.clear();
+            SetSource(p, m_stretch, m_speed);
         }
     }
 
@@ -226,7 +234,7 @@ private:
     std::wstring m_path;
     std::wstring m_stretch = L"fill";
     double m_speed = 1.0;
-    bool m_active = true;
+    bool m_active = false;
     bool m_hasFrame = false;
 };
 

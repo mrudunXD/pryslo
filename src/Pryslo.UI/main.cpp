@@ -55,6 +55,14 @@ constexpr UINT     kMsgAsyncDone = WM_APP + 201;
 enum class TabId { Wallpapers, Customize, Library, Monitors, Power, System, Logs };
 enum class FocusField { None, Search, LibFilter, PauseApps, TrimStart, TrimEnd };
 
+struct PreviewZone {
+    int id = 0;
+    D2D1_RECT_F rect{};
+    std::wstring path;
+    std::wstring stretch = L"fill";
+    double speed = 1.0;
+};
+
 struct HitZone {
     int id = 0;
     D2D1_RECT_F rect{};
@@ -173,15 +181,13 @@ public:
 
         m_state.Refresh(true);
         m_thumbs.Init(m_hwnd, m_d2dCtx.Get());
-        m_lockPreview.Init(m_d3dDev.Get(), m_dxgiMgr.Get(), m_d2dCtx.Get());
-        m_deskPreview.Init(m_d3dDev.Get(), m_dxgiMgr.Get(), m_d2dCtx.Get());
+        m_livePreview.Init(m_d3dDev.Get(), m_dxgiMgr.Get(), m_d2dCtx.Get());
         SyncPreviews();
 
         m_dropTarget.Attach(new StudioDropTarget(this));
         RegisterDragDrop(m_hwnd, m_dropTarget.Get());
 
-        SetTimer(m_hwnd, kTimerPreview, 33, nullptr);
-        SetTimer(m_hwnd, kTimerTrim, 2000, nullptr);
+        SetTimer(m_hwnd, kTimerTrim, 1500, nullptr);
         ShowWindow(m_hwnd, SW_SHOW);
         UpdateWindow(m_hwnd);
         return true;
@@ -256,16 +262,28 @@ private:
         }
     }
 
+    void TrimMemory()
+    {
+        if (m_d3dDev) {
+            ComPtr<IDXGIDevice3> dxgi3;
+            if (SUCCEEDED(m_d3dDev.As(&dxgi3))) dxgi3->Trim();
+        }
+        SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+    }
+
     void SyncPreviews()
     {
-        bool showLock = (m_tab == TabId::Wallpapers) || (m_tab == TabId::Customize && m_customTarget == 0);
-        bool showDesk = (m_tab == TabId::Wallpapers) || (m_tab == TabId::Customize && m_customTarget == 1);
-        if (!m_searchQuery.empty()) { showLock = false; showDesk = false; }
-
-        m_lockPreview.SetActive(showLock && m_winActive);
-        m_deskPreview.SetActive(showDesk && m_winActive);
-        m_lockPreview.SetSource(m_state.lockPreviewPath, m_state.config.lock.stretch, m_state.config.lock.playbackSpeed);
-        m_deskPreview.SetSource(m_state.desktopPreviewPath, m_state.config.desktop.stretch, m_state.config.desktop.playbackSpeed);
+        if (!m_winActive || m_hoverPreviewId == 0 || m_hoverPreviewPath.empty()) {
+            KillTimer(m_hwnd, kTimerPreview);
+            if (m_livePreview.HasSource()) {
+                m_livePreview.SetActive(false);
+                TrimMemory();
+            }
+            return;
+        }
+        m_livePreview.SetActive(true);
+        m_livePreview.SetSource(m_hoverPreviewPath, m_hoverPreviewStretch, m_hoverPreviewSpeed);
+        SetTimer(m_hwnd, kTimerPreview, 33, nullptr);
     }
 
     bool InitGraphics()
@@ -343,6 +361,7 @@ private:
             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 22.0f, L"en-US", &m_fClock);
 
         m_d2dCtx->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0), &m_br);
+        m_dwrite->CreateEllipsisTrimmingSign(m_fBody.Get(), &m_ellipsisSign);
         return BindSwapChainTarget();
     }
 
@@ -389,10 +408,8 @@ private:
         fmt->SetTextAlignment(ha);
         fmt->SetParagraphAlignment(va);
         DWRITE_TRIMMING tr{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
-        ComPtr<IDWriteInlineObject> ell;
         if (clip) {
-            m_dwrite->CreateEllipsisTrimmingSign(fmt, &ell);
-            fmt->SetTrimming(&tr, ell.Get());
+            fmt->SetTrimming(&tr, m_ellipsisSign.Get());
             fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         } else {
             fmt->SetTrimming(&tr, nullptr);
@@ -518,8 +535,14 @@ private:
         }
     }
 
-    void DrawSurfaceThumbnail(D2D1_RECT_F r, ID2D1Bitmap1* bmp, double dimOpacity, bool isLock)
+    void DrawSurfaceThumbnail(int previewId, D2D1_RECT_F r, const std::wstring& path, const std::wstring& stretch, double speed, double dimOpacity, bool isLock)
     {
+        if (!path.empty()) {
+            m_previewZones.push_back({ previewId, r, path, stretch, speed });
+        }
+        bool liveHere = (m_hoverPreviewId == previewId && !path.empty() && m_livePreview.Bitmap() != nullptr);
+        ID2D1Bitmap1* bmp = liveHere ? m_livePreview.Bitmap() : m_thumbs.Get(path);
+
         FillRR(r, 4.0f, C(0x09090C));
         if (bmp) {
             m_d2dCtx->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -544,6 +567,11 @@ private:
         } else {
             D2D1_RECT_F tb{ r.left, r.bottom - 11.0f, r.right, r.bottom };
             FillRR(tb, 0.0f, C(0x101012, 0.78f));
+        }
+        if (!path.empty() && !liveHere) {
+            D2D1_RECT_F hint{ r.right - 96.0f, r.bottom - 32.0f, r.right - 8.0f, r.bottom - 14.0f };
+            FillRR(hint, 4.0f, C(0x000000, 0.58f));
+            DrawTxt(L"Hover to play", m_fSub.Get(), hint, C(0xFFFFFF, 0.85f), DWRITE_TEXT_ALIGNMENT_CENTER);
         }
         StrokeRR(r, 4.0f, C(0xFFFFFF, 0.1f));
     }
@@ -856,6 +884,7 @@ private:
     {
         if (!m_d2dCtx || !m_targetBmp) return;
         m_hits.clear();
+        m_previewZones.clear();
         m_nextHitId = 1;
 
         float W = ClientDipW(), H = ClientDipH();
@@ -1092,9 +1121,10 @@ private:
             StrokeRR(cr, 8.0f, C(0xFFFFFF, 0.08f));
 
             D2D1_RECT_F tr{ cx + 1.0f, y + 1.0f, cx + cw - 1.0f, y + thumbH };
-            ID2D1Bitmap1* bmp = isLock ? m_lockPreview.Bitmap() : m_deskPreview.Bitmap();
-            double dim = isLock ? cfg.lock.dimOpacity : cfg.desktop.dimOpacity;
-            DrawSurfaceThumbnail(tr, bmp, dim, isLock);
+            const std::wstring& pPath = isLock ? m_state.lockPreviewPath : m_state.desktopPreviewPath;
+            const auto& pSurf = isLock ? cfg.lock : cfg.desktop;
+            double dim = pSurf.dimOpacity;
+            DrawSurfaceThumbnail(isLock ? 1 : 2, tr, pPath, pSurf.stretch, pSurf.playbackSpeed, dim, isLock);
 
             float by = y + thumbH + 10.0f;
             DrawTxt(isLock ? L"Lock Screen" : L"Desktop", m_fSec.Get(), { cx + 14.0f, by, cx + 115.0f, by + 22.0f }, C(0xFFFFFF));
@@ -1223,8 +1253,8 @@ private:
         D2D1_RECT_F br{ x, y, x + w, y + 98.0f };
         FillRR(br, 6.0f, C(0xFFFFFF, 0.048f));
         StrokeRR(br, 6.0f, C(0xFFFFFF, 0.072f));
-        DrawSurfaceThumbnail({ x + 12.0f, y + 10.0f, x + 156.0f, y + 88.0f },
-            isDesk ? m_deskPreview.Bitmap() : m_lockPreview.Bitmap(), s.dimOpacity, !isDesk);
+        DrawSurfaceThumbnail(3, { x + 12.0f, y + 10.0f, x + 156.0f, y + 88.0f },
+            src, s.stretch, s.playbackSpeed, s.dimOpacity, !isDesk);
         DrawTxt(isDesk ? L"Desktop Appearance" : L"Lock Screen Appearance", m_fSec.Get(), { x + 170.0f, y + 22.0f, x + w - 14.0f, y + 44.0f }, C(0xFFFFFF));
         DrawTxt(src.empty() ? L"No video selected — choose one on Wallpapers to preview live." : (L"Previewing: " + StudioState::BaseName(src)),
             m_fSub.Get(), { x + 170.0f, y + 46.0f, x + w - 14.0f, y + 66.0f }, C(0xFFFFFF, 0.56f));
@@ -1496,6 +1526,8 @@ private:
             return 0;
         }
         case WM_MOUSEMOVE: {
+            TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+            TrackMouseEvent(&tme);
             float dx = GET_X_LPARAM(lParam) * 96.0f / m_dpi;
             float dy = GET_Y_LPARAM(lParam) * 96.0f / m_dpi;
             if (m_dragHitId != 0) {
@@ -1503,6 +1535,26 @@ private:
                     if (h.id == m_dragHitId && h.onDrag) { h.onDrag(dx); Invalidate(); break; }
                 }
                 return 0;
+            }
+            int nextPreview = 0;
+            std::wstring nextPath, nextStretch = L"fill";
+            double nextSpeed = 1.0;
+            for (auto const& pz : m_previewZones) {
+                if (dx >= pz.rect.left && dx <= pz.rect.right && dy >= pz.rect.top && dy <= pz.rect.bottom) {
+                    nextPreview = pz.id;
+                    nextPath = pz.path;
+                    nextStretch = pz.stretch;
+                    nextSpeed = pz.speed;
+                    break;
+                }
+            }
+            if (nextPreview != m_hoverPreviewId || (nextPreview != 0 && nextPath != m_hoverPreviewPath)) {
+                m_hoverPreviewId = nextPreview;
+                m_hoverPreviewPath = nextPath;
+                m_hoverPreviewStretch = nextStretch;
+                m_hoverPreviewSpeed = nextSpeed;
+                SyncPreviews();
+                Invalidate();
             }
             int nextHover = 0;
             for (int i = static_cast<int>(m_hits.size()) - 1; i >= 0; --i) {
@@ -1515,6 +1567,15 @@ private:
             if (nextHover != m_hoverHit) { m_hoverHit = nextHover; Invalidate(); }
             return 0;
         }
+        case WM_MOUSELEAVE:
+            if (m_hoverPreviewId != 0 || m_hoverHit != 0) {
+                m_hoverPreviewId = 0;
+                m_hoverPreviewPath.clear();
+                m_hoverHit = 0;
+                SyncPreviews();
+                Invalidate();
+            }
+            return 0;
         case WM_LBUTTONDOWN: {
             float dx = GET_X_LPARAM(lParam) * 96.0f / m_dpi;
             float dy = GET_Y_LPARAM(lParam) * 96.0f / m_dpi;
@@ -1588,9 +1649,7 @@ private:
         }
         case WM_TIMER:
             if (wParam == kTimerPreview) {
-                bool dirty = m_lockPreview.Tick();
-                dirty = m_deskPreview.Tick() || dirty;
-                if (dirty) Invalidate();
+                if (m_livePreview.Tick()) Invalidate();
             } else if (wParam == kTimerSave) {
                 KillTimer(hwnd, kTimerSave);
                 m_state.SaveAndNotify();
@@ -1602,11 +1661,7 @@ private:
                 Invalidate();
             } else if (wParam == kTimerTrim) {
                 KillTimer(hwnd, kTimerTrim);
-                if (m_d3dDev) {
-                    ComPtr<IDXGIDevice3> dxgi3;
-                    if (SUCCEEDED(m_d3dDev.As(&dxgi3))) dxgi3->Trim();
-                }
-                SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+                TrimMemory();
             }
             return 0;
         case ThumbnailCache::kMsgThumbReady:
@@ -1626,10 +1681,10 @@ private:
             KillTimer(hwnd, kTimerPreview);
             KillTimer(hwnd, kTimerSave);
             KillTimer(hwnd, kTimerToast);
+            KillTimer(hwnd, kTimerTrim);
             RevokeDragDrop(hwnd);
             m_dropTarget.Reset();
-            m_lockPreview.Shutdown();
-            m_deskPreview.Shutdown();
+            m_livePreview.Shutdown();
             m_thumbs.Shutdown();
             PostQuitMessage(0);
             return 0;
@@ -1656,13 +1711,18 @@ private:
     ComPtr<ID2D1Bitmap1> m_targetBmp;
     ComPtr<ID2D1SolidColorBrush> m_br;
     ComPtr<IDWriteFactory> m_dwrite;
+    ComPtr<IDWriteInlineObject> m_ellipsisSign;
     ComPtr<IDWriteTextFormat> m_fTitle, m_fSec, m_fBody, m_fSub, m_fIcon, m_fCap, m_fMono, m_fClock;
     ComPtr<StudioDropTarget> m_dropTarget;
 
     PrysloUi::StudioState m_state;
-    PrysloUi::VideoPreviewPlayer m_lockPreview;
-    PrysloUi::VideoPreviewPlayer m_deskPreview;
+    PrysloUi::VideoPreviewPlayer m_livePreview;
     PrysloUi::ThumbnailCache m_thumbs;
+    std::vector<PreviewZone> m_previewZones;
+    int m_hoverPreviewId = 0;
+    std::wstring m_hoverPreviewPath;
+    std::wstring m_hoverPreviewStretch = L"fill";
+    double m_hoverPreviewSpeed = 1.0;
 
     TabId m_tab = TabId::Wallpapers;
     int m_customTarget = 0;
