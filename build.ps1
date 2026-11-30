@@ -54,7 +54,7 @@ $BuildServiceBlock = @"
 echo [4/6] Compiling Pryslo.Service.exe...
 cl.exe /nologo /std:c++20 /O2 /EHsc /MT /DNOMINMAX /DUNICODE /D_UNICODE /Fo"$ObjDir\\" /I"$Root\src\common" ^
     "$Root\src\Pryslo.Service\main.cpp" ^
-    "$ObjDir\pryslo.res" ^
+    "$ObjDir\pryslo_svc.res" ^
     /link /OUT:"$OutDir\Pryslo.Service.exe" ^
     wtsapi32.lib userenv.lib advapi32.lib user32.lib
 if errorlevel 1 exit /b 1
@@ -70,8 +70,14 @@ if ($SkipServiceIfRunning) {
 $CmdScript = @"
 call "$VcVars" >nul
 
-echo [Resources] Compiling Win32 icons, manifests, and embedded UI...
-"$RcExe" /nologo /I"$Root\src\common" /fo"$ObjDir\pryslo.res" "$Root\src\common\pryslo.rc"
+echo [Resources] Compiling Win32 icons, manifests, and per-binary version info...
+"$RcExe" /nologo /I"$Root\src\common" /dPRYSLO_FILE_DESC="\"Pryslo Desktop Engine\"" /fo"$ObjDir\pryslo_desk.res" "$Root\src\common\pryslo.rc"
+if errorlevel 1 exit /b 1
+"$RcExe" /nologo /I"$Root\src\common" /dPRYSLO_FILE_DESC="\"Pryslo Lock Screen Service\"" /fo"$ObjDir\pryslo_svc.res" "$Root\src\common\pryslo.rc"
+if errorlevel 1 exit /b 1
+"$RcExe" /nologo /I"$Root\src\common" /dPRYSLO_FILE_DESC="\"Pryslo CLI\"" /fo"$ObjDir\pryslo_cli.res" "$Root\src\common\pryslo.rc"
+if errorlevel 1 exit /b 1
+"$RcExe" /nologo /I"$Root\src\common" /dPRYSLO_FILE_DESC="\"Pryslo Studio\"" /fo"$ObjDir\pryslo_ui.res" "$Root\src\common\pryslo.rc"
 if errorlevel 1 exit /b 1
 
 echo [2/6] Compiling Pryslo.Payload.dll...
@@ -87,7 +93,7 @@ echo [3/6] Compiling Pryslo.Desktop.exe...
 cl.exe /nologo /std:c++20 /O2 /EHsc /MT /DNOMINMAX /DUNICODE /D_UNICODE /Fo"$ObjDir\\" /I"$Root\src\common" ^
     "$Root\src\Pryslo.Desktop\main.cpp" ^
     "$Root\src\Pryslo.Desktop\DesktopEngine.cpp" ^
-    "$ObjDir\pryslo.res" ^
+    "$ObjDir\pryslo_desk.res" ^
     /link /SUBSYSTEM:WINDOWS /OUT:"$OutDir\Pryslo.Desktop.exe" ^
     mfplat.lib mf.lib mfuuid.lib d3d11.lib dxgi.lib dcomp.lib d2d1.lib dwrite.lib dwmapi.lib wtsapi32.lib shlwapi.lib user32.lib shell32.lib ole32.lib oleaut32.lib advapi32.lib
 if errorlevel 1 exit /b 1
@@ -98,7 +104,7 @@ echo [5/6] Compiling Pryslo.exe (CLI)...
 cl.exe /nologo /std:c++20 /O2 /EHsc /MT /DNOMINMAX /DUNICODE /D_UNICODE /Fo"$ObjDir\\" /I"$GenDir" /I"$Root\src\common" ^
     "$Root\src\Pryslo.CLI\main.cpp" ^
     "$Root\src\common\PosterHelper.cpp" ^
-    "$ObjDir\pryslo.res" ^
+    "$ObjDir\pryslo_cli.res" ^
     /link /OUT:"$OutDir\Pryslo.exe" ^
     windowsapp.lib ole32.lib mfplat.lib mfreadwrite.lib mfuuid.lib windowscodecs.lib shell32.lib advapi32.lib user32.lib
 if errorlevel 1 exit /b 1
@@ -107,7 +113,7 @@ echo [6/6] Compiling Pryslo.UI.exe (Native Direct2D Studio)...
 cl.exe /nologo /std:c++20 /O2 /EHsc /MT /DNOMINMAX /DUNICODE /D_UNICODE /Fo"$ObjDir\\" /I"$GenDir" /I"$Root\src\common" ^
     "$Root\src\Pryslo.UI\main.cpp" ^
     "$Root\src\common\PosterHelper.cpp" ^
-    "$ObjDir\pryslo.res" ^
+    "$ObjDir\pryslo_ui.res" ^
     /link /SUBSYSTEM:WINDOWS /OUT:"$OutDir\Pryslo.UI.exe" ^
     windowsapp.lib d3d11.lib dxgi.lib dcomp.lib d2d1.lib dwrite.lib dwmapi.lib gdi32.lib psapi.lib shell32.lib shlwapi.lib ole32.lib oleaut32.lib mfplat.lib mf.lib mfreadwrite.lib mfuuid.lib windowscodecs.lib advapi32.lib user32.lib
 if errorlevel 1 exit /b 1

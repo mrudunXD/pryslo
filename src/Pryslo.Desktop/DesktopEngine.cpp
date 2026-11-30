@@ -342,6 +342,57 @@ bool MonitorVideoHost::UpdateDimLayer(double dimOpacity)
     return true;
 }
 
+static HRESULT SetMediaEngineSourceBuffered(IMFMediaEngine* engine, const std::wstring& videoPath)
+{
+    if (!engine || videoPath.empty()) return E_INVALIDARG;
+
+    wchar_t uriBuf[1024]{};
+    DWORD uriLen = ARRAYSIZE(uriBuf);
+    BSTR bstrSrc = nullptr;
+    if (SUCCEEDED(UrlCreateFromPathW(videoPath.c_str(), uriBuf, &uriLen, 0))) {
+        bstrSrc = SysAllocString(uriBuf);
+    } else {
+        bstrSrc = SysAllocString(videoPath.c_str());
+    }
+
+    // Buffer videos <= 64 MB into RAM so looping never causes continuous SSD reads (0 MB/s disk)
+    HRESULT hr = E_FAIL;
+    HANDLE hFile = CreateFileW(videoPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER fsz{};
+        if (GetFileSizeEx(hFile, &fsz) && fsz.QuadPart > 0 && fsz.QuadPart <= 64LL * 1024LL * 1024LL) {
+            std::vector<BYTE> buf(static_cast<size_t>(fsz.QuadPart));
+            DWORD got = 0;
+            if (ReadFile(hFile, buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr) && got == buf.size()) {
+                ComPtr<IStream> memStream;
+                memStream.Attach(SHCreateMemStream(buf.data(), got));
+                if (memStream) {
+                    ComPtr<IMFByteStream> mfStream;
+                    ComPtr<IMFMediaEngineEx> engineEx;
+                    if (SUCCEEDED(MFCreateMFByteStreamOnStream(memStream.Get(), &mfStream)) &&
+                        SUCCEEDED(engine->QueryInterface(IID_PPV_ARGS(&engineEx))))
+                    {
+                        ComPtr<IMFAttributes> bsAttrs;
+                        if (SUCCEEDED(mfStream.As(&bsAttrs))) {
+                            // Hint MIME/extension so Media Foundation picks the right demuxer immediately
+                            bsAttrs->SetString(MF_BYTESTREAM_ORIGIN_NAME, videoPath.c_str());
+                        }
+                        hr = engineEx->SetSourceFromByteStream(mfStream.Get(), bstrSrc);
+                    }
+                }
+            }
+        }
+        CloseHandle(hFile);
+    }
+
+    if (FAILED(hr)) {
+        hr = engine->SetSource(bstrSrc);
+    }
+    SysFreeString(bstrSrc);
+    return hr;
+}
+
 bool MonitorVideoHost::InitMediaEngine(const std::wstring& videoPath, const SurfaceSettings& surf)
 {
     if (videoPath.empty() || GetFileAttributesW(videoPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -373,17 +424,7 @@ bool MonitorVideoHost::InitMediaEngine(const std::wstring& videoPath, const Surf
     m_mediaEngine->SetVolume(surf.muted ? 0.0 : std::clamp(surf.volume, 0.0, 1.0));
     m_mediaEngine->SetPlaybackRate(std::clamp(surf.playbackSpeed, 0.25, 4.0));
 
-    // Convert file path cleanly to file:/// URI if needed
-    wchar_t uriBuf[1024]{};
-    DWORD uriLen = ARRAYSIZE(uriBuf);
-    BSTR bstrSrc = nullptr;
-    if (SUCCEEDED(UrlCreateFromPathW(videoPath.c_str(), uriBuf, &uriLen, 0))) {
-        bstrSrc = SysAllocString(uriBuf);
-    } else {
-        bstrSrc = SysAllocString(videoPath.c_str());
-    }
-    hr = m_mediaEngine->SetSource(bstrSrc);
-    SysFreeString(bstrSrc);
+    hr = SetMediaEngineSourceBuffered(m_mediaEngine.Get(), videoPath);
     if (FAILED(hr)) return false;
 
     m_mediaEngine->Play();
@@ -439,16 +480,7 @@ void MonitorVideoHost::UpdateSettings(const PrysloConfig& cfg, const std::wstrin
 
         if (!videoPath.empty() && _wcsicmp(videoPath.c_str(), m_videoPath.c_str()) != 0) {
             m_videoPath = videoPath;
-            wchar_t uriBuf[1024]{};
-            DWORD uriLen = ARRAYSIZE(uriBuf);
-            BSTR bstr = nullptr;
-            if (SUCCEEDED(UrlCreateFromPathW(videoPath.c_str(), uriBuf, &uriLen, 0))) {
-                bstr = SysAllocString(uriBuf);
-            } else {
-                bstr = SysAllocString(videoPath.c_str());
-            }
-            m_mediaEngine->SetSource(bstr);
-            SysFreeString(bstr);
+            SetMediaEngineSourceBuffered(m_mediaEngine.Get(), videoPath);
             if (!m_paused.load()) m_mediaEngine->Play();
         }
     }
@@ -638,7 +670,7 @@ void MonitorVideoHost::RenderLoop()
                 if (SUCCEEDED(m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuf)))) {
                     HRESULT hr = m_mediaEngine->TransferVideoFrame(backBuf.Get(), &normSrc, &dstRect, &blackBg);
                     if (SUCCEEDED(hr)) {
-                        m_swapChain->Present(0, 0);
+                        m_swapChain->Present(1, 0);
                     }
                 }
             }
@@ -711,7 +743,8 @@ void MonitorVideoHost::RenderLoop()
         }
 
         int fps = m_targetFps > 0 ? m_targetFps : 60;
-        DWORD intervalMs = static_cast<DWORD>(std::max(4, 1000 / fps));
+        // Poll OnVideoStreamTick at 2x target rate (min 8ms) to avoid beat-frequency frame judder
+        DWORD intervalMs = static_cast<DWORD>(std::clamp(1000 / (fps * 2), 8, 20));
         if (hTimer) {
             LARGE_INTEGER due{};
             due.QuadPart = -static_cast<LONGLONG>(intervalMs) * 10000LL;

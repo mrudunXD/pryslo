@@ -40,7 +40,8 @@ void AddTrayIcon(HWND hwnd, HINSTANCE hInst)
 
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = Pryslo::WM_PRYSLO_TRAY_ICON;
-    g_nid.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_PRYSLO_ICON));
+    g_nid.hIcon = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_PRYSLO_ICON), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
     if (!g_nid.hIcon) {
         g_nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     }

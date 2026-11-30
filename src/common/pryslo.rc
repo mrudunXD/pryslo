@@ -1,6 +1,10 @@
 #include <windows.h>
 #include "../common/ResourceIds.h"
 
+#ifndef PRYSLO_FILE_DESC
+#define PRYSLO_FILE_DESC "Pryslo"
+#endif
+
 IDI_PRYSLO_ICON ICON "../../assets/pryslo.ico"
 1 RT_MANIFEST "../../assets/app.manifest"
 
@@ -18,7 +22,7 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "Pryslo Open Source"
-            VALUE "FileDescription", "Pryslo Hardware-Accelerated Live Wallpaper"
+            VALUE "FileDescription", PRYSLO_FILE_DESC
             VALUE "FileVersion", "1.0.0.0"
             VALUE "ProductName", "Pryslo"
             VALUE "ProductVersion", "1.0.0.0"
