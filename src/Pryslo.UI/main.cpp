@@ -61,6 +61,7 @@ struct PreviewZone {
     std::wstring path;
     std::wstring stretch = L"fill";
     double speed = 1.0;
+    bool isLock = false;
 };
 
 struct HitZone {
@@ -281,6 +282,29 @@ private:
         }
     }
 
+    void UpdatePreviewPointer(float dx, float dy, bool leftDown)
+    {
+        bool hitLock = false;
+        bool hitDesk = false;
+        for (auto const& pz : m_previewZones) {
+            if (dx >= pz.rect.left && dx <= pz.rect.right && dy >= pz.rect.top && dy <= pz.rect.bottom) {
+                float nx = (dx - pz.rect.left) / std::max(1.0f, pz.rect.right - pz.rect.left);
+                float ny = (dy - pz.rect.top) / std::max(1.0f, pz.rect.bottom - pz.rect.top);
+                bool sameAsLock = !pz.isLock && !pz.path.empty() &&
+                    (_wcsicmp(pz.path.c_str(), m_state.lockPreviewPath.c_str()) == 0);
+                if (pz.isLock || sameAsLock) {
+                    m_lockPreview.SetPointer(nx, ny, true, leftDown);
+                    hitLock = true;
+                } else {
+                    m_deskPreview.SetPointer(nx, ny, true, leftDown);
+                    hitDesk = true;
+                }
+            }
+        }
+        if (!hitLock) m_lockPreview.SetPointer(0.5f, 0.5f, false, false);
+        if (!hitDesk) m_deskPreview.SetPointer(0.5f, 0.5f, false, false);
+    }
+
     void SyncPreviews()
     {
         bool showLock = m_winActive && m_searchQuery.empty() &&
@@ -300,7 +324,7 @@ private:
         if (!deskProxy.empty()) m_deskPreview.SetSource(deskProxy, m_state.config.desktop.stretch, m_state.config.desktop.playbackSpeed);
 
         if ((showLock && !lockProxy.empty()) || (showDesk && !sameSrc && !deskProxy.empty())) {
-            SetTimer(m_hwnd, kTimerPreview, 42, nullptr); // ~24 fps matching 24 fps proxy
+            SetTimer(m_hwnd, kTimerPreview, 16, nullptr); // ~60 fps live preview
             if (!m_didWarmupTrim) {
                 SetTimer(m_hwnd, kTimerTrim, 3000, nullptr); // 1-shot warmup trim
             }
@@ -594,7 +618,7 @@ private:
 
     void DrawSurfaceThumbnail(int previewId, D2D1_RECT_F r, const std::wstring& path, const std::wstring& stretch, double speed, double dimOpacity, bool isLock)
     {
-        (void)previewId; (void)stretch; (void)speed;
+        m_previewZones.push_back({ previewId, r, path, stretch, speed, isLock });
         bool sameAsLock = !isLock && !path.empty() && (_wcsicmp(path.c_str(), m_state.lockPreviewPath.c_str()) == 0);
         ID2D1Bitmap1* liveBmp = isLock ? m_lockPreview.Bitmap() : (sameAsLock ? m_lockPreview.Bitmap() : m_deskPreview.Bitmap());
         ID2D1Bitmap1* bmp = liveBmp ? liveBmp : m_thumbs.Get(path);
@@ -923,7 +947,15 @@ private:
             { L"\uE7F4", L"Desktop background engine", deskDesc, L"System", L"desktop engine process tray", false, false,
                 [this](D2D1_RECT_F rr) {
                     DrawButton({ rr.right - 196.0f, rr.top + 5.0f, rr.right - 138.0f, rr.top + 31.0f }, L"Start", false, false, [this]() {
-                        Pryslo::LaunchSiblingDetached(Pryslo::kDesktopExeName); Sleep(200); m_state.Refresh(false); ShowToast(L"Desktop engine started."); Invalidate();
+                        if (Pryslo::LaunchSiblingDetached(Pryslo::kDesktopExeName)) {
+                            bool up = false;
+                            for (int i = 0; i < 10; ++i) { Sleep(100); if (FindWindowW(Pryslo::kDesktopMsgClass, nullptr)) { up = true; break; } }
+                            m_state.Refresh(false);
+                            ShowToast(up ? L"Desktop engine started." : L"Desktop engine failed to start.");
+                        } else {
+                            ShowToast(L"Failed to launch Pryslo.Desktop.exe.");
+                        }
+                        Invalidate();
                     });
                     DrawButton({ rr.right - 132.0f, rr.top + 5.0f, rr.right - 64.0f, rr.top + 31.0f }, L"Pause", false, false, [this]() {
                         if (HWND h = FindWindowW(Pryslo::kDesktopMsgClass, nullptr)) PostMessageW(h, Pryslo::WM_PRYSLO_PAUSE_TOGGLE, 0, 0);
@@ -1179,7 +1211,15 @@ private:
             DrawTxt(L"Desktop engine is not running", m_fBody.Get(), { x + 44.0f, y + 8.0f, x + w - 130.0f, y + 26.0f }, C(0xFFFFFF));
             DrawTxt(L"Desktop wallpaper is enabled but the background engine is stopped.", m_fSub.Get(), { x + 44.0f, y + 27.0f, x + w - 130.0f, y + 46.0f }, C(0xFFFFFF, 0.6f));
             DrawButton({ x + w - 122.0f, y + 14.0f, x + w - 12.0f, y + 40.0f }, L"Start Engine", true, false, [this]() {
-                Pryslo::LaunchSiblingDetached(Pryslo::kDesktopExeName); Sleep(200); m_state.Refresh(false); ShowToast(L"Desktop engine started."); Invalidate();
+                if (Pryslo::LaunchSiblingDetached(Pryslo::kDesktopExeName)) {
+                    bool up = false;
+                    for (int i = 0; i < 10; ++i) { Sleep(100); if (FindWindowW(Pryslo::kDesktopMsgClass, nullptr)) { up = true; break; } }
+                    m_state.Refresh(false);
+                    ShowToast(up ? L"Desktop engine started." : L"Desktop engine failed to start.");
+                } else {
+                    ShowToast(L"Failed to launch Pryslo.Desktop.exe.");
+                }
+                Invalidate();
             });
             y += 66.0f;
         }
@@ -1227,13 +1267,13 @@ private:
             if (isLock) {
                 srcTxt = (cfg.lock.sourceMode == L"folder")
                     ? (L"Folder: " + StudioState::BaseName(cfg.lock.folderPath))
-                    : (cfg.lock.videoPath.empty() ? L"No video selected" : StudioState::BaseName(cfg.lock.videoPath));
+                    : (cfg.lock.videoPath.empty() ? L"No wallpaper selected" : Pryslo::GetSourceDisplayName(cfg.lock.videoPath));
             } else if (cfg.desktopExtra.syncWithLock) {
                 srcTxt = L"Mirroring Lock Screen";
             } else {
                 srcTxt = (cfg.desktop.sourceMode == L"folder")
                     ? (L"Folder: " + StudioState::BaseName(cfg.desktop.folderPath))
-                    : (cfg.desktop.videoPath.empty() ? L"No video selected" : StudioState::BaseName(cfg.desktop.videoPath));
+                    : (cfg.desktop.videoPath.empty() ? L"No wallpaper selected" : Pryslo::GetSourceDisplayName(cfg.desktop.videoPath));
             }
             DrawTxt(srcTxt, m_fSub.Get(), { cx + 14.0f, by + 26.0f, cx + cw - 14.0f, by + 44.0f }, C(0xFFFFFF, 0.58f));
 
@@ -1333,7 +1373,7 @@ private:
         DrawSurfaceThumbnail(3, { x + 12.0f, y + 10.0f, x + 156.0f, y + 88.0f },
             src, s.stretch, s.playbackSpeed, s.dimOpacity, !isDesk);
         DrawTxt(isDesk ? L"Desktop Appearance" : L"Lock Screen Appearance", m_fSec.Get(), { x + 170.0f, y + 22.0f, x + w - 14.0f, y + 44.0f }, C(0xFFFFFF));
-        DrawTxt(src.empty() ? L"No video selected — choose one on Wallpapers to preview live." : (L"Previewing: " + StudioState::BaseName(src)),
+        DrawTxt(src.empty() ? L"No wallpaper selected — choose one on Wallpapers to preview live." : (L"Previewing: " + Pryslo::GetSourceDisplayName(src)),
             m_fSub.Get(), { x + 170.0f, y + 46.0f, x + w - 14.0f, y + 66.0f }, C(0xFFFFFF, 0.56f));
         y += 110.0f;
 
@@ -1359,7 +1399,7 @@ private:
         std::transform(q.begin(), q.end(), q.begin(), ::towlower);
         for (auto const& it : m_state.library) {
             if (!q.empty() && maxItems == 0) {
-                std::wstring nm = it.name;
+                std::wstring nm = it.name + L" " + it.badge + L" " + it.subtitle;
                 std::transform(nm.begin(), nm.end(), nm.begin(), ::towlower);
                 if (nm.find(q) == std::wstring::npos) continue;
             }
@@ -1367,7 +1407,7 @@ private:
             if (maxItems > 0 && items.size() >= maxItems) break;
         }
         if (items.empty()) {
-            DrawTxt(L"No .mp4 / .mkv / .webm videos found.", m_fSub.Get(), { x + 4.0f, y, x + w, y + 26.0f }, C(0xFFFFFF, 0.56f));
+            DrawTxt(L"No wallpapers match your filter.", m_fSub.Get(), { x + 4.0f, y, x + w, y + 26.0f }, C(0xFFFFFF, 0.56f));
             return y + 32.0f;
         }
         int cols = std::max(1, static_cast<int>((w + 8.0f) / 225.0f));
@@ -1390,6 +1430,14 @@ private:
                 m_d2dCtx->DrawBitmap(tb, tr, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                 m_d2dCtx->PopAxisAlignedClip();
             }
+            if (!items[i].badge.empty()) {
+                float bwBadge = static_cast<float>(items[i].badge.size()) * 6.4f + 16.0f;
+                D2D1_RECT_F brBadge{ tr.left + 7.0f, tr.top + 7.0f, tr.left + 7.0f + bwBadge, tr.top + 25.0f };
+                FillRR(brBadge, 9.0f, C(0x0D1119, 0.80f));
+                StrokeRR(brBadge, 9.0f, C(0x52B6FF, 0.45f), 1.0f);
+                DrawTxt(items[i].badge, m_fCap.Get(), brBadge, C(0xD8EEFF, 0.96f),
+                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            }
             DrawTxt(items[i].name, m_fSub.Get(), { cx + 8.0f, cy + th + 6.0f, cx + cw - 8.0f, cy + th + 24.0f }, C(0xFFFFFF, 0.92f));
 
             std::wstring p = items[i].path;
@@ -1405,7 +1453,7 @@ private:
 
     float RenderLibraryPage(float x, float y, float w)
     {
-        DrawTextBox({ x, y, x + 240.0f, y + 30.0f }, m_libFilter, L"Filter videos by name...", FocusField::LibFilter, true);
+        DrawTextBox({ x, y, x + 240.0f, y + 30.0f }, m_libFilter, L"Filter scenes & videos...", FocusField::LibFilter, true);
         DrawButton({ x + w - 124.0f, y, x + w, y + 30.0f }, L"Import Video...", true, false, [this]() {
             std::wstring p = StudioState::ShowOpenDialog(m_hwnd, false);
             if (!p.empty()) { ShowToast(m_state.ApplyTarget(L"both", p)); SyncPreviews(); Invalidate(); }
@@ -1441,7 +1489,7 @@ private:
             wchar_t nm[128]{};
             swprintf_s(nm, L"Display %zu (%ldx%ld)%s", i + 1, m.width, m.height, m.primary ? L" · Primary" : L"");
             DrawTxt(nm, m_fBody.Get(), { x + 132.0f, y + 16.0f, x + w - 210.0f, y + 36.0f }, C(0xFFFFFF));
-            DrawTxt(mapped.empty() ? L"Using shared Desktop wallpaper" : (L"Custom: " + StudioState::BaseName(mapped)),
+            DrawTxt(mapped.empty() ? L"Using shared Desktop wallpaper" : (L"Custom: " + Pryslo::GetSourceDisplayName(mapped)),
                 m_fSub.Get(), { x + 132.0f, y + 38.0f, x + w - 210.0f, y + 58.0f }, C(0xFFFFFF, 0.56f));
             std::wstring dev = m.device;
             DrawButton({ x + w - 202.0f, y + 24.0f, x + w - 98.0f, y + 52.0f }, L"Assign Video...", true, false, [this, dev]() {
@@ -1469,7 +1517,7 @@ private:
             if (ID2D1Bitmap1* tb = m_thumbs.Get(eff)) m_d2dCtx->DrawBitmap(tb, tr, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             std::wstring title = vd.name + (vd.active ? L"  [Active]" : L"");
             DrawTxt(title, m_fBody.Get(), { x + 132.0f, y + 16.0f, x + w - 210.0f, y + 36.0f }, C(0xFFFFFF));
-            DrawTxt(mapped.empty() ? L"Using shared Desktop wallpaper" : (L"Custom: " + StudioState::BaseName(mapped)),
+            DrawTxt(mapped.empty() ? L"Using shared Desktop wallpaper" : (L"Custom: " + Pryslo::GetSourceDisplayName(mapped)),
                 m_fSub.Get(), { x + 132.0f, y + 38.0f, x + w - 210.0f, y + 58.0f }, C(0xFFFFFF, 0.56f));
             std::wstring vdid = vd.id;
             DrawButton({ x + w - 202.0f, y + 24.0f, x + w - 98.0f, y + 52.0f }, L"Assign Video...", true, false, [this, vdid]() {
@@ -1616,6 +1664,7 @@ private:
         case WM_MOUSEMOVE: {
             float dx = GET_X_LPARAM(lParam) * 96.0f / m_dpi;
             float dy = GET_Y_LPARAM(lParam) * 96.0f / m_dpi;
+            UpdatePreviewPointer(dx, dy, (wParam & MK_LBUTTON) != 0);
             if (m_dragHitId != 0) {
                 for (auto const& h : m_hits) {
                     if (h.id == m_dragHitId && h.onDrag) { h.onDrag(dx); Invalidate(); break; }
@@ -1636,6 +1685,7 @@ private:
         case WM_LBUTTONDOWN: {
             float dx = GET_X_LPARAM(lParam) * 96.0f / m_dpi;
             float dy = GET_Y_LPARAM(lParam) * 96.0f / m_dpi;
+            UpdatePreviewPointer(dx, dy, true);
             bool hitText = false;
             for (int i = static_cast<int>(m_hits.size()) - 1; i >= 0; --i) {
                 auto const& h = m_hits[i];
@@ -1659,12 +1709,16 @@ private:
             if (m_focus != FocusField::None) { m_focus = FocusField::None; Invalidate(); }
             return 0;
         }
-        case WM_LBUTTONUP:
+        case WM_LBUTTONUP: {
+            float dx = GET_X_LPARAM(lParam) * 96.0f / m_dpi;
+            float dy = GET_Y_LPARAM(lParam) * 96.0f / m_dpi;
+            UpdatePreviewPointer(dx, dy, false);
             if (m_dragHitId != 0) {
                 m_dragHitId = 0;
                 ReleaseCapture();
             }
             return 0;
+        }
         case WM_MOUSEWHEEL: {
             int delta = GET_WHEEL_DELTA_WPARAM(wParam);
             m_scrollY = std::clamp(m_scrollY - static_cast<float>(delta) * 0.45f, 0.0f, m_maxScrollY);
