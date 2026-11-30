@@ -95,7 +95,7 @@ cl.exe /nologo /std:c++20 /O2 /EHsc /MT /DNOMINMAX /DUNICODE /D_UNICODE /Fo"$Obj
     "$Root\src\Pryslo.Desktop\DesktopEngine.cpp" ^
     "$ObjDir\pryslo_desk.res" ^
     /link /SUBSYSTEM:WINDOWS /OUT:"$OutDir\Pryslo.Desktop.exe" ^
-    mfplat.lib mf.lib mfuuid.lib d3d11.lib dxgi.lib dcomp.lib d2d1.lib dwrite.lib dwmapi.lib wtsapi32.lib shlwapi.lib user32.lib shell32.lib ole32.lib oleaut32.lib advapi32.lib
+    mfplat.lib mf.lib mfreadwrite.lib mfuuid.lib d3d11.lib dxgi.lib dcomp.lib d2d1.lib dwrite.lib dwmapi.lib wtsapi32.lib shlwapi.lib user32.lib shell32.lib ole32.lib oleaut32.lib advapi32.lib
 if errorlevel 1 exit /b 1
 
 $BuildServiceBlock
