@@ -40,6 +40,8 @@ struct DesktopExtraSettings {
     int oledIdleMinutes = 0;                    // 0 = off, else fade to #000000 after N min idle
     bool oledPixelShift = false;                // subtle +/-3px drift
     bool autoMuteOnOtherAudio = false;          // mute wallpaper audio while Spotify/browser plays
+    bool spanMonitors = false;                  // stretch one video across all monitors
+    bool audioPrimaryOnly = true;               // play desktop audio only on primary monitor
     double parallaxStrength = 0.0;              // 0.0 .. 1.0
     bool visualizerEnabled = false;
     double visualizerOpacity = 0.75;            // 0.1 .. 1.0
@@ -377,6 +379,8 @@ inline void WriteSurfaceJson(std::ostringstream& os, const SurfaceSettings& s, c
            << "    \"oledIdleMinutes\": " << extra->oledIdleMinutes << ",\n"
            << "    \"oledPixelShift\": " << (extra->oledPixelShift ? "true" : "false") << ",\n"
            << "    \"autoMuteOnOtherAudio\": " << (extra->autoMuteOnOtherAudio ? "true" : "false") << ",\n"
+           << "    \"spanMonitors\": " << (extra->spanMonitors ? "true" : "false") << ",\n"
+           << "    \"audioPrimaryOnly\": " << (extra->audioPrimaryOnly ? "true" : "false") << ",\n"
            << "    \"parallaxStrength\": " << extra->parallaxStrength << ",\n"
            << "    \"visualizerEnabled\": " << (extra->visualizerEnabled ? "true" : "false") << ",\n"
            << "    \"visualizerOpacity\": " << extra->visualizerOpacity << ",\n"
@@ -426,6 +430,8 @@ inline PrysloConfig LoadConfig(const wchar_t* path = kConfigPath)
         cfg.desktopExtra.oledIdleMinutes      = detail::GetJsonInt(deskSec, "oledIdleMinutes", cfg.desktopExtra.oledIdleMinutes);
         cfg.desktopExtra.oledPixelShift       = detail::GetJsonBool(deskSec, "oledPixelShift", cfg.desktopExtra.oledPixelShift);
         cfg.desktopExtra.autoMuteOnOtherAudio = detail::GetJsonBool(deskSec, "autoMuteOnOtherAudio", cfg.desktopExtra.autoMuteOnOtherAudio);
+        cfg.desktopExtra.spanMonitors         = detail::GetJsonBool(deskSec, "spanMonitors", cfg.desktopExtra.spanMonitors);
+        cfg.desktopExtra.audioPrimaryOnly     = detail::GetJsonBool(deskSec, "audioPrimaryOnly", cfg.desktopExtra.audioPrimaryOnly);
         cfg.desktopExtra.parallaxStrength     = detail::GetJsonDouble(deskSec, "parallaxStrength", cfg.desktopExtra.parallaxStrength);
         cfg.desktopExtra.visualizerEnabled    = detail::GetJsonBool(deskSec, "visualizerEnabled", cfg.desktopExtra.visualizerEnabled);
         cfg.desktopExtra.visualizerOpacity    = detail::GetJsonDouble(deskSec, "visualizerOpacity", cfg.desktopExtra.visualizerOpacity);

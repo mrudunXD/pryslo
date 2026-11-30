@@ -150,6 +150,8 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (g_mgr) {
             if (wParam == WTS_SESSION_LOCK) g_mgr->OnSessionLockChanged(true);
             else if (wParam == WTS_SESSION_UNLOCK) g_mgr->OnSessionLockChanged(false);
+            else if (wParam == WTS_REMOTE_CONNECT) g_mgr->OnRemoteSessionChanged(true);
+            else if (wParam == WTS_REMOTE_DISCONNECT) g_mgr->OnRemoteSessionChanged(false);
         }
         return 0;
     case WM_POWERBROADCAST:

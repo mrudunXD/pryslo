@@ -98,7 +98,7 @@ bool MonitorVideoHost::Initialize(
     m_stretch = cfg.desktop.stretch;
     m_dimOpacity = std::clamp(cfg.desktop.dimOpacity, 0.0, 0.85);
     m_playbackSpeed = std::clamp(cfg.desktop.playbackSpeed, 0.25, 4.0);
-    m_muted = cfg.desktop.muted;
+    m_muted = cfg.desktop.muted || (cfg.desktopExtra.audioPrimaryOnly && !m_isPrimary);
     m_volume = std::clamp(cfg.desktop.volume, 0.0, 1.0);
     m_hardwareDecode = cfg.desktop.hardwareDecode;
     const auto& activeSurf = cfg.desktopExtra.syncWithLock ? cfg.lock : cfg.desktop;
@@ -400,7 +400,7 @@ void MonitorVideoHost::UpdateSettings(const PrysloConfig& cfg, const std::wstrin
     m_parallaxStrength.store(std::clamp(cfg.desktopExtra.parallaxStrength, 0.0, 1.0));
     m_oledPixelShift.store(cfg.desktopExtra.oledPixelShift);
 
-    m_muted = cfg.desktop.muted;
+    m_muted = cfg.desktop.muted || (cfg.desktopExtra.audioPrimaryOnly && !m_isPrimary);
     m_volume = std::clamp(cfg.desktop.volume, 0.0, 1.0);
 
     {
@@ -876,20 +876,36 @@ bool DesktopEngineManager::Start()
         return TRUE;
     }, reinterpret_cast<LPARAM>(&monitors));
 
-    for (size_t i = 0; i < monitors.size(); ++i) {
-        std::wstring video = ResolveVideoForMonitor(monitors[i].dev, i);
-        if (video.empty()) continue;
+    if (m_cfg.desktopExtra.spanMonitors && monitors.size() > 1) {
+        RECT unionRc = monitors[0].rc;
+        HMONITOR primMon = monitors[0].hMon;
+        for (size_t i = 1; i < monitors.size(); ++i) {
+            UnionRect(&unionRc, &unionRc, &monitors[i].rc);
+            if (monitors[i].primary) primMon = monitors[i].hMon;
+        }
+        std::wstring video = ResolveVideoForMonitor(L"SPAN", 0);
+        if (!video.empty()) {
+            auto player = std::make_unique<MonitorVideoHost>(primMon, unionRc, L"SPAN", true);
+            if (player->Initialize(host, m_cfg, video)) {
+                m_hosts.push_back(std::move(player));
+            }
+        }
+    } else {
+        for (size_t i = 0; i < monitors.size(); ++i) {
+            std::wstring video = ResolveVideoForMonitor(monitors[i].dev, i);
+            if (video.empty()) continue;
 
-        auto player = std::make_unique<MonitorVideoHost>(monitors[i].hMon, monitors[i].rc, monitors[i].dev, monitors[i].primary);
-        if (player->Initialize(host, m_cfg, video)) {
-            wchar_t msg[512]{};
-            swprintf_s(msg, L"Monitor '%s' (%ldx%ld) playing '%s'.",
-                monitors[i].dev.c_str(),
-                monitors[i].rc.right - monitors[i].rc.left,
-                monitors[i].rc.bottom - monitors[i].rc.top,
-                video.c_str());
-            DesktopLog(msg);
-            m_hosts.push_back(std::move(player));
+            auto player = std::make_unique<MonitorVideoHost>(monitors[i].hMon, monitors[i].rc, monitors[i].dev, monitors[i].primary);
+            if (player->Initialize(host, m_cfg, video)) {
+                wchar_t msg[512]{};
+                swprintf_s(msg, L"Monitor '%s' (%ldx%ld) playing '%s'.",
+                    monitors[i].dev.c_str(),
+                    monitors[i].rc.right - monitors[i].rc.left,
+                    monitors[i].rc.bottom - monitors[i].rc.top,
+                    video.c_str());
+                DesktopLog(msg);
+                m_hosts.push_back(std::move(player));
+            }
         }
     }
 
@@ -910,6 +926,7 @@ void DesktopEngineManager::ReloadConfig()
                        (next.desktopExtra.syncWithLock != m_cfg.desktopExtra.syncWithLock) ||
                        (next.desktop.hardwareDecode != m_cfg.desktop.hardwareDecode) ||
                        (next.desktopExtra.preferIntegratedGpu != m_cfg.desktopExtra.preferIntegratedGpu) ||
+                       (next.desktopExtra.spanMonitors != m_cfg.desktopExtra.spanMonitors) ||
                        (m_hosts.empty() && (next.desktop.enabled || next.desktopExtra.syncWithLock));
     m_cfg = next;
 
@@ -934,6 +951,12 @@ void DesktopEngineManager::OnDisplayChanged()
 void DesktopEngineManager::OnSessionLockChanged(bool locked)
 {
     m_sessionLocked = locked;
+    EvaluatePauseAndOcclusion();
+}
+
+void DesktopEngineManager::OnRemoteSessionChanged(bool remote)
+{
+    m_remoteSession = remote;
     EvaluatePauseAndOcclusion();
 }
 
@@ -1113,6 +1136,7 @@ void DesktopEngineManager::EvaluatePauseAndOcclusion()
         oledIdle ||
         m_manualPaused ||
         m_sessionLocked ||
+        m_remoteSession ||
         (m_cfg.power.pauseOnDisplayOff && !m_displayOn) ||
         (m_cfg.power.pauseOnBatterySaver && batterySaver) ||
         (m_cfg.power.pauseOnBattery && onBattery);
@@ -1145,12 +1169,13 @@ void DesktopEngineManager::EvaluatePauseAndOcclusion()
         }
     }
 
-    // Per-monitor occlusion scan: pause ONLY monitors covered by maximized/fullscreen apps
+    // Per-monitor & 8x6 grid multi-window occlusion scan
     struct OccCtx {
         const std::vector<std::unique_ptr<MonitorVideoHost>>* hosts;
         std::vector<bool> occluded;
+        std::vector<uint64_t> gridMasks;
         bool checkMax;
-    } ctx{ &m_hosts, std::vector<bool>(m_hosts.size(), false), m_cfg.desktopExtra.pauseOnMaximized };
+    } ctx{ &m_hosts, std::vector<bool>(m_hosts.size(), false), std::vector<uint64_t>(m_hosts.size(), 0), m_cfg.desktopExtra.pauseOnMaximized };
 
     if (ctx.checkMax) {
         EnumWindows([](HWND hWnd, LPARAM lp) -> BOOL {
@@ -1175,21 +1200,41 @@ void DesktopEngineManager::EvaluatePauseAndOcclusion()
             HMONITOR hMon = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONULL);
             auto* c = reinterpret_cast<OccCtx*>(lp);
             for (size_t i = 0; i < c->hosts->size(); ++i) {
-                if (c->occluded[i] || (*c->hosts)[i]->Monitor() != hMon) continue;
+                if (c->occluded[i]) continue;
+                bool isSpan = ((*c->hosts)[i]->DeviceName() == L"SPAN");
+                if (!isSpan && (*c->hosts)[i]->Monitor() != hMon) continue;
 
-                MONITORINFO mi{};
-                mi.cbSize = sizeof(mi);
-                if (!GetMonitorInfoW(hMon, &mi)) continue;
+                RECT workRc = (*c->hosts)[i]->Rect();
+                if (!isSpan) {
+                    MONITORINFO mi{};
+                    mi.cbSize = sizeof(mi);
+                    if (GetMonitorInfoW(hMon, &mi)) workRc = mi.rcWork;
+                }
 
                 RECT inter{};
-                if (IntersectRect(&inter, &wndRc, &mi.rcWork)) {
-                    double workArea = static_cast<double>(
-                        std::max(1L, mi.rcWork.right - mi.rcWork.left) *
-                        std::max(1L, mi.rcWork.bottom - mi.rcWork.top));
-                    double interArea = static_cast<double>(
-                        std::max(0L, inter.right - inter.left) *
-                        std::max(0L, inter.bottom - inter.top));
+                if (IntersectRect(&inter, &wndRc, &workRc)) {
+                    long rw = std::max(1L, workRc.right - workRc.left);
+                    long rh = std::max(1L, workRc.bottom - workRc.top);
+                    double workArea = static_cast<double>(rw) * static_cast<double>(rh);
+                    double interArea = static_cast<double>(std::max(0L, inter.right - inter.left) * std::max(0L, inter.bottom - inter.top));
                     if (IsZoomed(hWnd) || (interArea / workArea) >= 0.94) {
+                        c->occluded[i] = true;
+                        continue;
+                    }
+                    // Mark 8x6 grid cells whose centers fall inside this window
+                    for (int gy = 0; gy < 6; ++gy) {
+                        long cy = workRc.top + (rh * (gy * 2 + 1)) / 12;
+                        if (cy < inter.top || cy >= inter.bottom) continue;
+                        for (int gx = 0; gx < 8; ++gx) {
+                            long cx = workRc.left + (rw * (gx * 2 + 1)) / 16;
+                            if (cx >= inter.left && cx < inter.right) {
+                                c->gridMasks[i] |= (1ULL << (gy * 8 + gx));
+                            }
+                        }
+                    }
+                    int covered = 0;
+                    for (int k = 0; k < 48; ++k) if (c->gridMasks[i] & (1ULL << k)) ++covered;
+                    if (covered >= 43) {
                         c->occluded[i] = true;
                     }
                 }

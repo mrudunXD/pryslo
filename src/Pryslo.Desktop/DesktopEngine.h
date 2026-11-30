@@ -118,6 +118,7 @@ public:
     void ReloadConfig();
     void OnDisplayChanged();
     void OnSessionLockChanged(bool locked);
+    void OnRemoteSessionChanged(bool remote);
     void OnDisplayPowerChanged(bool displayOn);
     void EvaluatePauseAndOcclusion();
     void ToggleManualPause();
@@ -131,6 +132,7 @@ private:
     PrysloConfig m_cfg;
     std::vector<std::unique_ptr<MonitorVideoHost>> m_hosts;
     bool m_sessionLocked = false;
+    bool m_remoteSession = false;
     bool m_displayOn = true;
     bool m_manualPaused = false;
     bool m_inStart = false;

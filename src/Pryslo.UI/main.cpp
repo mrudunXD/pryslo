@@ -6,7 +6,7 @@
 #include <windowsx.h>
 #include <dwmapi.h>
 #include <d3d11.h>
-#include <dxgi1_3.h>
+#include <dxgi1_6.h>
 #include <dcomp.h>
 #include <d2d1_1.h>
 #include <dwrite.h>
@@ -299,8 +299,10 @@ private:
         if (!deskProxy.empty()) m_deskPreview.SetSource(deskProxy, m_state.config.desktop.stretch, m_state.config.desktop.playbackSpeed);
 
         if ((showLock && !lockProxy.empty()) || (showDesk && !sameSrc && !deskProxy.empty())) {
-            SetTimer(m_hwnd, kTimerPreview, 40, nullptr); // ~25 fps matching 24 fps proxy
-            SetTimer(m_hwnd, kTimerTrim, 2500, nullptr);   // 1-shot DXGI trim after warmup
+            SetTimer(m_hwnd, kTimerPreview, 42, nullptr); // ~24 fps matching 24 fps proxy
+            if (!m_didWarmupTrim) {
+                SetTimer(m_hwnd, kTimerTrim, 3000, nullptr); // 1-shot warmup trim
+            }
         } else {
             KillTimer(m_hwnd, kTimerPreview);
             KillTimer(m_hwnd, kTimerTrim);
@@ -318,9 +320,24 @@ private:
         UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
         D3D_FEATURE_LEVEL lvls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
         D3D_FEATURE_LEVEL flOut{};
-        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
-            lvls, ARRAYSIZE(lvls), D3D11_SDK_VERSION, &m_d3dDev, &flOut, &m_d3dCtx)))
+
+        ComPtr<IDXGIAdapter1> iGpu;
         {
+            ComPtr<IDXGIFactory6> fac6;
+            if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&fac6)))) {
+                fac6->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IID_PPV_ARGS(&iGpu));
+            }
+        }
+        HRESULT hr = E_FAIL;
+        if (iGpu) {
+            hr = D3D11CreateDevice(iGpu.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags,
+                lvls, ARRAYSIZE(lvls), D3D11_SDK_VERSION, &m_d3dDev, &flOut, &m_d3dCtx);
+        }
+        if (FAILED(hr)) {
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+                lvls, ARRAYSIZE(lvls), D3D11_SDK_VERSION, &m_d3dDev, &flOut, &m_d3dCtx);
+        }
+        if (FAILED(hr)) {
             if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 lvls, ARRAYSIZE(lvls), D3D11_SDK_VERSION, &m_d3dDev, &flOut, &m_d3dCtx)))
                 return false;
@@ -808,6 +825,9 @@ private:
                         s.loopFadeSec = v / 10.0; QueueSave(true);
                     });
                 }
+            });
+            rows.push_back({ L"\uE7F5", L"Primary display audio only", L"Prevent audio echo across multiple monitors", cat, L"audio primary display monitor echo", false, s.muted,
+                [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.audioPrimaryOnly, [this, &ex](bool on) { ex.audioPrimaryOnly = on; QueueSave(true); }); }
             });
             rows.push_back({ L"\uE74F", L"Auto-mute on other audio", L"Mute while Spotify, browser, or Discord plays", cat, L"mute duck audio spotify", false, s.muted,
                 [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.autoMuteOnOtherAudio, [this, &ex](bool on) { ex.autoMuteOnOtherAudio = on; QueueSave(true); }); }
@@ -1317,13 +1337,13 @@ private:
 
         auto rows = BuildCustomizeRows(isDesk);
         std::vector<RowSpec> vis(rows.begin(), rows.begin() + 4);
-        std::vector<RowSpec> perf(rows.begin() + 4, isDesk ? rows.begin() + 11 : rows.end());
+        std::vector<RowSpec> perf(rows.begin() + 4, isDesk ? rows.begin() + 12 : rows.end());
         DrawTxt(L"Visuals & Audio", m_fSec.Get(), { x + 4.0f, y, x + w, y + 24.0f }, C(0xFFFFFF, 0.9f));
         y += 28.0f + DrawRowsGrid(x, y + 28.0f, w, vis) + 10.0f;
         DrawTxt(L"Performance & Playback", m_fSec.Get(), { x + 4.0f, y, x + w, y + 24.0f }, C(0xFFFFFF, 0.9f));
         y += 28.0f + DrawRowsGrid(x, y + 28.0f, w, perf) + 10.0f;
-        if (isDesk && rows.size() > 11) {
-            std::vector<RowSpec> fx(rows.begin() + 11, rows.end());
+        if (isDesk && rows.size() > 12) {
+            std::vector<RowSpec> fx(rows.begin() + 12, rows.end());
             DrawTxt(L"Desktop Effects & Widgets", m_fSec.Get(), { x + 4.0f, y, x + w, y + 24.0f }, C(0xFFFFFF, 0.9f));
             y += 28.0f + DrawRowsGrid(x, y + 28.0f, w, fx);
         }
@@ -1393,6 +1413,17 @@ private:
 
     float RenderMonitorsPage(float x, float y, float w)
     {
+        if (m_state.monitors.size() > 1) {
+            std::vector<RowSpec> spanRow = {
+                { L"\uE7F4", L"Span across all monitors", L"Stretch one desktop video seamlessly across all displays", L"Monitors", L"span ultrawide multi monitor", true, false,
+                    [this](D2D1_RECT_F rr) {
+                        DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, m_state.config.desktopExtra.spanMonitors, [this](bool on) {
+                            m_state.config.desktopExtra.spanMonitors = on; QueueSave(true);
+                        });
+                    } }
+            };
+            y += DrawRowsGrid(x, y, w, spanRow, true) + 6.0f;
+        }
         for (size_t i = 0; i < m_state.monitors.size(); ++i) {
             auto const& m = m_state.monitors[i];
             auto it = m_state.config.desktopExtra.monitorVideos.find(m.device);
@@ -1687,7 +1718,8 @@ private:
                 Invalidate();
             } else if (wParam == kTimerTrim) {
                 KillTimer(hwnd, kTimerTrim);
-                TrimMemory(false);
+                m_didWarmupTrim = true;
+                TrimMemory(true);
             }
             return 0;
         case ThumbnailCache::kMsgThumbReady:
@@ -1767,6 +1799,7 @@ private:
     std::wstring m_trimEndStr = L"0.0";
 
     bool m_toastVisible = false;
+    bool m_didWarmupTrim = false;
     std::wstring m_toastText;
     bool m_dragActive = false;
     int m_dragZone = 1;
