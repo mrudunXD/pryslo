@@ -166,7 +166,7 @@ public:
             WS_EX_NOREDIRECTIONBITMAP,
             Pryslo::kUiWndClass,
             L"Pryslo",
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN,
             (sw - w) / 2, (sh - h) / 2, w, h,
             nullptr, nullptr, hInst, this);
         if (!m_hwnd) return false;
@@ -180,6 +180,7 @@ public:
         DwmSetWindowAttribute(m_hwnd, 38, &mica, sizeof(mica)); // DWMWA_SYSTEMBACKDROP_TYPE
         MARGINS m{ -1, -1, -1, -1 };
         DwmExtendFrameIntoClientArea(m_hwnd, &m);
+        SetWindowPos(m_hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
 
         m_dpi = static_cast<float>(GetDpiForWindow(m_hwnd));
         if (!InitGraphics()) return false;
@@ -656,6 +657,7 @@ private:
         std::function<void(D2D1_RECT_F)> drawRight;
         std::function<void(D2D1_RECT_F)> drawBottom;
         float extraH = 0.0f;
+        float rightReserve = 220.0f;
     };
 
     float DrawRowCard(D2D1_RECT_F r, const RowSpec& spec)
@@ -669,7 +671,7 @@ private:
         DrawTxt(spec.glyph, m_fIcon.Get(), { r.left + 10.0f, r.top + 12.0f, r.left + 40.0f, r.top + 44.0f },
             C(0xFFFFFF, 0.78f * alpha), DWRITE_TEXT_ALIGNMENT_CENTER);
 
-        float textRight = spec.drawRight ? (r.right - 220.0f) : (r.right - 14.0f);
+        float textRight = spec.drawRight ? (r.right - spec.rightReserve) : (r.right - 14.0f);
         std::wstring title = spec.name;
         if (!m_searchQuery.empty() && !spec.category.empty()) title += L"  [" + spec.category + L"]";
         DrawTxt(title, m_fBody.Get(), { r.left + 44.0f, r.top + 9.0f, textRight, r.top + 28.0f }, C(0xFFFFFF, 0.94f * alpha));
@@ -1244,17 +1246,17 @@ private:
                     QueueSave(true);
                 });
             } else {
-                DrawButton({ cx + 14.0f, btnY, cx + 120.0f, btnY + 26.0f }, L"Choose Video...", true, false, [this, tgt]() {
+                DrawButton({ cx + 14.0f, btnY, cx + 94.0f, btnY + 26.0f }, L"Video...", true, false, [this, tgt]() {
                     std::wstring p = StudioState::ShowOpenDialog(m_hwnd, false);
                     if (!p.empty()) { ShowToast(m_state.ApplyTarget(tgt, p)); SyncPreviews(); Invalidate(); }
                 });
-                DrawButton({ cx + 126.0f, btnY, cx + 194.0f, btnY + 26.0f }, L"Folder...", false, false, [this, tgt]() {
+                DrawButton({ cx + 100.0f, btnY, cx + 168.0f, btnY + 26.0f }, L"Folder...", false, false, [this, tgt]() {
                     std::wstring p = StudioState::ShowOpenDialog(m_hwnd, true);
                     if (!p.empty()) { ShowToast(m_state.ApplyTarget(tgt, p)); SyncPreviews(); Invalidate(); }
                 });
                 bool hasSrc = isLock ? !m_state.lockPreviewPath.empty() : !m_state.desktopPreviewPath.empty();
                 if (hasSrc) {
-                    DrawButton({ cx + 200.0f, btnY, cx + 254.0f, btnY + 26.0f }, L"Clear", false, true, [this, isLock]() {
+                    DrawButton({ cx + 174.0f, btnY, cx + 226.0f, btnY + 26.0f }, L"Clear", false, true, [this, isLock]() {
                         auto& sf = isLock ? m_state.config.lock : m_state.config.desktop;
                         sf.enabled = false; sf.videoPath.clear(); sf.folderPath.clear();
                         if (!isLock) m_state.config.desktopExtra.syncWithLock = false;
@@ -1272,25 +1274,25 @@ private:
         y += cardH + 12.0f;
 
         std::vector<RowSpec> quick = {
-            { L"\uE8B9", L"Apply same wallpaper to both", L"Pick one video or folder (or drag & drop anywhere)", L"", L"", false, false,
+            { L"\uE8B9", L"Apply to both screens", L"Pick one video or folder (or drag & drop)", L"", L"", false, false,
                 [this](D2D1_RECT_F rr) {
-                    DrawButton({ rr.right - 154.0f, rr.top + 5.0f, rr.right - 74.0f, rr.top + 31.0f }, L"Video...", true, false, [this]() {
+                    DrawButton({ rr.right - 144.0f, rr.top + 5.0f, rr.right - 72.0f, rr.top + 31.0f }, L"Video...", true, false, [this]() {
                         std::wstring p = StudioState::ShowOpenDialog(m_hwnd, false);
                         if (!p.empty()) { ShowToast(m_state.ApplyTarget(L"both", p)); SyncPreviews(); Invalidate(); }
                     });
-                    DrawButton({ rr.right - 68.0f, rr.top + 5.0f, rr.right, rr.top + 31.0f }, L"Folder...", false, false, [this]() {
+                    DrawButton({ rr.right - 66.0f, rr.top + 5.0f, rr.right, rr.top + 31.0f }, L"Folder...", false, false, [this]() {
                         std::wstring p = StudioState::ShowOpenDialog(m_hwnd, true);
                         if (!p.empty()) { ShowToast(m_state.ApplyTarget(L"both", p)); SyncPreviews(); Invalidate(); }
                     });
-                } },
-            { L"\uE895", L"Mirror Lock Screen on Desktop", L"Keep Desktop automatically synced with Lock Screen", L"", L"", false, false,
+                }, nullptr, 0.0f, 160.0f },
+            { L"\uE895", L"Mirror Lock Screen", L"Sync Desktop with Lock Screen", L"", L"", false, false,
                 [this](D2D1_RECT_F rr) {
                     DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, m_state.config.desktopExtra.syncWithLock, [this](bool on) {
                         m_state.config.desktopExtra.syncWithLock = on;
                         if (on) m_state.config.desktop.enabled = true;
                         QueueSave(true);
                     });
-                } }
+                }, nullptr, 0.0f, 62.0f }
         };
         if (m_state.desktopPid) {
             quick.push_back({ L"\uE768", L"Live playback controls", L"Pause, resume, or skip to next playlist video", L"", L"", true, false,
