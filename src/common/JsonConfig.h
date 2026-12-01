@@ -399,7 +399,7 @@ inline void WriteSurfaceJson(std::ostringstream& os, const SurfaceSettings& s, c
 inline PrysloConfig LoadConfig(const wchar_t* path = kConfigPath)
 {
     PrysloConfig cfg;
-    HANDLE hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    HANDLE hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) {
         return cfg;
@@ -490,11 +490,21 @@ inline bool SaveConfig(const PrysloConfig& cfg, const wchar_t* path = kConfigPat
     }
 
     GrantAppContainerAccess(tmpPath.c_str(), false, GENERIC_READ);
-    if (!MoveFileExW(tmpPath.c_str(), path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    GrantUsersAccess(tmpPath.c_str(), false, GENERIC_READ | GENERIC_WRITE | DELETE);
+    bool moved = false;
+    for (int i = 0; i < 6; ++i) {
+        if (MoveFileExW(tmpPath.c_str(), path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            moved = true;
+            break;
+        }
+        Sleep(20);
+    }
+    if (!moved) {
         DeleteFileW(tmpPath.c_str());
         return false;
     }
     GrantAppContainerAccess(path, false, GENERIC_READ);
+    GrantUsersAccess(path, false, GENERIC_READ | GENERIC_WRITE | DELETE);
     return true;
 }
 

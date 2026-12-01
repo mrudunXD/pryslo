@@ -3,11 +3,16 @@
 #include "../common/SecurityHelper.h"
 
 #include <windows.h>
+#include <sddl.h>
 #include <wtsapi32.h>
 #include <userenv.h>
 #include <tlhelp32.h>
+#include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 
 #pragma comment(lib, "wtsapi32.lib")
 #pragma comment(lib, "userenv.lib")
@@ -15,16 +20,43 @@
 
 namespace {
 
+static constexpr GUID kGuidConsoleDisplayState =
+    { 0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 } };
+static constexpr GUID kGuidSessionDisplayStatus =
+    { 0x2b84c20e, 0xad23, 0x4ddf, { 0x93, 0xdb, 0x05, 0xff, 0xbd, 0x7e, 0xfc, 0xa5 } };
+
+struct PidAttachInfo {
+    ULONGLONG firstSeenTick = 0;
+    ULONGLONG lastAttemptTick = 0;
+    int failCount = 0;
+    bool attachedLogged = false;
+    bool failLogged = false;
+};
+
 SERVICE_STATUS        g_svcStatus{};
 SERVICE_STATUS_HANDLE g_svcHandle = nullptr;
 HANDLE                g_stopEvent = nullptr;
+HANDLE                g_supervisorWakeEvent = nullptr;
+HANDLE                g_activeSvcEvent = nullptr;
+HPOWERNOTIFY          g_powDisplay = nullptr;
+HPOWERNOTIFY          g_powSessionDisp = nullptr;
 CRITICAL_SECTION      g_attachCs{};
-INIT_ONCE             g_attachCsInit = INIT_ONCE_STATIC_INIT;
+CRITICAL_SECTION      g_launchCs{};
+CRITICAL_SECTION      g_stateCs{};
+INIT_ONCE             g_locksInit = INIT_ONCE_STATIC_INIT;
 
-void EnsureAttachLock()
+std::atomic<ULONGLONG> g_lastTriggerTick{ 0 };
+std::unordered_map<DWORD, bool> g_sessionLockHint;
+std::unordered_map<DWORD, PidAttachInfo> g_pidInfo;
+std::unordered_set<DWORD> g_desktopLaunchNeeded;
+std::unordered_set<DWORD> g_bootDesktopChecked;
+
+void EnsureServiceLocks()
 {
-    InitOnceExecuteOnce(&g_attachCsInit, [](PINIT_ONCE, PVOID, PVOID*) -> BOOL {
+    InitOnceExecuteOnce(&g_locksInit, [](PINIT_ONCE, PVOID, PVOID*) -> BOOL {
         InitializeCriticalSection(&g_attachCs);
+        InitializeCriticalSection(&g_launchCs);
+        InitializeCriticalSection(&g_stateCs);
         return TRUE;
     }, nullptr, nullptr);
 }
@@ -34,91 +66,83 @@ void ServiceLog(const wchar_t* msg)
     Pryslo::LogToFile(Pryslo::kServiceLogPath, L"Service", msg);
 }
 
-bool IsProcessRunningInSession(const wchar_t* exeName, DWORD targetSessionId)
+void WakeSupervisor(bool bumpTriggerWindow = false)
 {
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return false;
-
-    PROCESSENTRY32W pe{};
-    pe.dwSize = sizeof(pe);
-    bool found = false;
-    if (Process32FirstW(snap, &pe)) {
-        do {
-            if (_wcsicmp(pe.szExeFile, exeName) == 0) {
-                DWORD sid = 0;
-                if (targetSessionId == 0xFFFFFFFF ||
-                    (ProcessIdToSessionId(pe.th32ProcessID, &sid) && sid == targetSessionId))
-                {
-                    found = true;
-                    break;
-                }
-            }
-        } while (Process32NextW(snap, &pe));
+    if (bumpTriggerWindow) {
+        g_lastTriggerTick.store(GetTickCount64());
     }
-    CloseHandle(snap);
-    return found;
+    if (g_supervisorWakeEvent) {
+        SetEvent(g_supervisorWakeEvent);
+    }
 }
 
-bool TryAttachLockApp(int maxWaitMs = 6000, DWORD targetSid = 0xFFFFFFFF)
+bool IsProcessRunningInSession(const wchar_t* exeName, DWORD targetSessionId)
 {
-    EnsureAttachLock();
-    if (targetSid == 0xFFFFFFFF) {
-        targetSid = WTSGetActiveConsoleSessionId();
+    return !Pryslo::FindAllProcessesByName(exeName, targetSessionId).empty();
+}
+
+bool SessionHasLoggedInUser(DWORD sessionId)
+{
+    LPWSTR userName = nullptr;
+    DWORD bytes = 0;
+    bool hasUser = false;
+    if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, sessionId, WTSUserName, &userName, &bytes)) {
+        hasUser = (userName && userName[0] != L'\0');
+        WTSFreeMemory(userName);
     }
+    return hasUser;
+}
 
-    if (GetFileAttributesW(Pryslo::kPayloadStaged) == INVALID_FILE_ATTRIBUTES) {
-        if (!Pryslo::StagePayloadDll()) {
-            ServiceLog(L"Cannot attach: failed to stage Pryslo.Payload.dll.");
-            return false;
+bool QuerySessionStateFlags(DWORD sessionId, WTS_CONNECTSTATE_CLASS& outState, DWORD& outFlags)
+{
+    outState = WTSDisconnected;
+    outFlags = WTS_SESSIONSTATE_UNKNOWN;
+    WTSINFOEXW* infoEx = nullptr;
+    DWORD bytes = 0;
+    if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, sessionId, WTSSessionInfoEx,
+        reinterpret_cast<LPWSTR*>(&infoEx), &bytes))
+    {
+        bool ok = false;
+        if (infoEx && infoEx->Level == 1) {
+            outState = infoEx->Data.WTSInfoExLevel1.SessionState;
+            outFlags = infoEx->Data.WTSInfoExLevel1.SessionFlags;
+            ok = true;
         }
-    }
-
-    int tries = maxWaitMs / 15;
-    if (tries < 1) tries = 1;
-
-    for (int i = 0; i < tries; ++i) {
-        if (!TryEnterCriticalSection(&g_attachCs)) {
-            Sleep(15);
-            continue;
-        }
-        bool done = false;
-        DWORD pid = Pryslo::FindProcessIdByName(L"LockApp.exe", nullptr, targetSid);
-        if (pid != 0) {
-            if (Pryslo::IsModuleLoadedInProcess(pid, Pryslo::kPayloadDllName)) {
-                done = true;
-            } else if (Pryslo::InjectDllIntoProcess(pid, Pryslo::kPayloadStaged)) {
-                wchar_t buf[128]{};
-                swprintf_s(buf, L"Attached Pryslo.Payload.dll to LockApp.exe (PID %lu, session %lu).", pid, targetSid);
-                ServiceLog(buf);
-                done = true;
-            }
-        }
-        LeaveCriticalSection(&g_attachCs);
-        if (done) return true;
-        Sleep(15);
+        WTSFreeMemory(infoEx);
+        return ok;
     }
     return false;
 }
 
 bool LaunchDesktopEngineInSession(DWORD sessionId, bool asSystemService)
 {
+    EnsureServiceLocks();
+    EnterCriticalSection(&g_launchCs);
+
     auto cfg = Pryslo::LoadConfig();
     if (!cfg.desktop.enabled && !cfg.desktopExtra.syncWithLock) {
+        LeaveCriticalSection(&g_launchCs);
+        return false;
+    }
+
+    if (asSystemService && !SessionHasLoggedInUser(sessionId)) {
+        LeaveCriticalSection(&g_launchCs);
         return false;
     }
 
     if (IsProcessRunningInSession(Pryslo::kDesktopExeName, sessionId)) {
-        // Signal already-running instance to check state/resume
         HWND hMsgWnd = FindWindowW(Pryslo::kDesktopMsgClass, nullptr);
         if (hMsgWnd) {
             PostMessageW(hMsgWnd, Pryslo::WM_PRYSLO_RELOAD, 0, 0);
         }
+        LeaveCriticalSection(&g_launchCs);
         return true;
     }
 
     std::wstring desktopExe = Pryslo::GetSiblingPath(Pryslo::kDesktopExeName);
     if (GetFileAttributesW(desktopExe.c_str()) == INVALID_FILE_ATTRIBUTES) {
         ServiceLog(L"Missing Pryslo.Desktop.exe alongside service executable.");
+        LeaveCriticalSection(&g_launchCs);
         return false;
     }
 
@@ -128,15 +152,15 @@ bool LaunchDesktopEngineInSession(DWORD sessionId, bool asSystemService)
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         PROCESS_INFORMATION pi{};
-        if (CreateProcessW(desktopExe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
-            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
-        {
+        BOOL ok = CreateProcessW(desktopExe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+        if (ok) {
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
             ServiceLog(L"Launched Pryslo.Desktop.exe in current user session.");
-            return true;
         }
-        return false;
+        LeaveCriticalSection(&g_launchCs);
+        return ok != FALSE;
     }
 
     HANDLE hUserToken = nullptr;
@@ -144,6 +168,7 @@ bool LaunchDesktopEngineInSession(DWORD sessionId, bool asSystemService)
         wchar_t buf[128]{};
         swprintf_s(buf, L"WTSQueryUserToken(session=%lu) failed: %lu", sessionId, GetLastError());
         ServiceLog(buf);
+        LeaveCriticalSection(&g_launchCs);
         return false;
     }
 
@@ -152,6 +177,7 @@ bool LaunchDesktopEngineInSession(DWORD sessionId, bool asSystemService)
         SecurityIdentification, TokenPrimary, &hDupToken);
     CloseHandle(hUserToken);
     if (!dupOk) {
+        LeaveCriticalSection(&g_launchCs);
         return false;
     }
 
@@ -191,66 +217,255 @@ bool LaunchDesktopEngineInSession(DWORD sessionId, bool asSystemService)
 
     if (envBlock) DestroyEnvironmentBlock(envBlock);
     CloseHandle(hDupToken);
+    LeaveCriticalSection(&g_launchCs);
     return ok != FALSE;
 }
 
-DWORD WINAPI BootMonitorThread(LPVOID /*param*/)
+// Single pass across all sessions & LockApp processes: attaches safely only to initialized, non-PLM-suspended LockApp.
+// Returns: anyLockSession (should keep watching), anyPendingAttach (needs fast polling).
+void EvaluateSessionsAndAttachLockApp(
+    const Pryslo::PrysloConfig& cfg,
+    bool& outAnyLockSession,
+    bool& outAnyPendingAttach)
 {
-    ServiceLog(L"Boot monitor thread active (checking cold-boot LockApp / active session).");
+    outAnyLockSession = false;
+    outAnyPendingAttach = false;
 
-    bool attachedLock = false;
-    bool launchedDesktop = false;
+    std::unordered_set<DWORD> eligibleLockSids;
+    std::unordered_set<DWORD> explicitlyUnlockedSids;
+    std::vector<DWORD> sessionsToLaunchDesktop;
 
-    // Immediately at OS boot (pre-login) attach to LockApp.exe as soon as Winlogon spawns it,
-    // NEVER inject if the user session is already unlocked (LockApp is PLM-suspended while unlocked!).
-    // Poll 50ms for the first 30s, then 250ms up to ~3 minutes for slower cold boots.
-    for (int i = 0; i < 1200; ++i) {
-        if (WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0) return 0;
+    PWTS_SESSION_INFOW pSessions = nullptr;
+    DWORD sessionCount = 0;
+    if (WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &pSessions, &sessionCount)) {
+        EnsureServiceLocks();
+        EnterCriticalSection(&g_stateCs);
 
-        bool isUnlocked = false;
-        bool isActive = false;
-        DWORD activeSid = WTSGetActiveConsoleSessionId();
-        if (activeSid != 0xFFFFFFFF) {
-            WTSINFOEXW* infoEx = nullptr;
-            DWORD bytes = 0;
-            if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, activeSid, WTSSessionInfoEx,
-                reinterpret_cast<LPWSTR*>(&infoEx), &bytes))
+        for (DWORD i = 0; i < sessionCount; ++i) {
+            DWORD sid = pSessions[i].SessionId;
+            if (sid == 0 || sid == 65536) continue; // Session 0 services, 65536 listener
+
+            WTS_CONNECTSTATE_CLASS state = pSessions[i].State;
+            DWORD flags = WTS_SESSIONSTATE_UNKNOWN;
+            QuerySessionStateFlags(sid, state, flags);
+
+            bool hasUser = SessionHasLoggedInUser(sid);
+            bool hintLocked = false;
+            if (auto it = g_sessionLockHint.find(sid); it != g_sessionLockHint.end()) {
+                hintLocked = it->second;
+            }
+            bool wantDesktop = (g_desktopLaunchNeeded.count(sid) > 0);
+
+            bool isConfirmedUnlocked = (state == WTSActive && hasUser && flags == WTS_SESSIONSTATE_UNLOCK && !hintLocked);
+            bool isLockOrPreLogon =
+                (flags == WTS_SESSIONSTATE_LOCK) ||
+                hintLocked ||
+                (!hasUser && (state == WTSActive || state == WTSConnected)) ||
+                (flags == WTS_SESSIONSTATE_UNKNOWN && (state == WTSActive || state == WTSConnected));
+
+            if (isConfirmedUnlocked) {
+                explicitlyUnlockedSids.insert(sid);
+                bool firstSeenUnlocked = g_bootDesktopChecked.insert(sid).second;
+                if (wantDesktop || firstSeenUnlocked) {
+                    sessionsToLaunchDesktop.push_back(sid);
+                }
+                g_desktopLaunchNeeded.erase(sid);
+            } else if (isLockOrPreLogon) {
+                eligibleLockSids.insert(sid);
+                outAnyLockSession = true;
+            }
+        }
+        LeaveCriticalSection(&g_stateCs);
+        WTSFreeMemory(pSessions);
+    }
+
+    for (DWORD sid : sessionsToLaunchDesktop) {
+        LaunchDesktopEngineInSession(sid, true);
+    }
+
+    if (!cfg.lock.enabled) {
+        return;
+    }
+
+    auto lockProcs = Pryslo::FindAllProcessesByName(L"LockApp.exe");
+    ULONGLONG now = GetTickCount64();
+
+    // Prune exited PIDs from g_pidInfo
+    std::unordered_set<DWORD> livePids;
+    for (auto const& m : lockProcs) livePids.insert(m.pid);
+    for (auto it = g_pidInfo.begin(); it != g_pidInfo.end(); ) {
+        if (livePids.count(it->first) == 0) it = g_pidInfo.erase(it);
+        else ++it;
+    }
+
+    const bool withinTriggerWindow = (now - g_lastTriggerTick.load()) < 90000ULL;
+
+    for (auto const& m : lockProcs) {
+        // Never touch LockApp if its session is confirmed unlocked desktop (where Windows keeps it PLM-suspended)
+        if (explicitlyUnlockedSids.count(m.sessionId) > 0 && eligibleLockSids.count(m.sessionId) == 0) {
+            continue;
+        }
+        if (eligibleLockSids.count(m.sessionId) == 0 && !withinTriggerWindow) {
+            continue;
+        }
+
+        auto& info = g_pidInfo[m.pid];
+        if (info.firstSeenTick == 0) {
+            info.firstSeenTick = now;
+        }
+
+        if (Pryslo::IsModuleLoadedInProcess(m.pid, Pryslo::kPayloadDllName)) {
+            if (!info.attachedLogged) {
+                info.attachedLogged = true;
+            }
+            continue;
+        }
+
+        outAnyPendingAttach = true;
+
+        // Avoid CreateRemoteThread before loader initializes kernel32.dll or while PLM-suspended!
+        if (!Pryslo::IsModuleLoadedInProcess(m.pid, L"kernel32.dll")) {
+            continue;
+        }
+        auto actState = Pryslo::GetProcessActivityState(m.pid);
+        if (actState == Pryslo::ProcessActivityState::AllSuspended ||
+            actState == Pryslo::ProcessActivityState::NotFound)
+        {
+            continue;
+        }
+
+        if (info.failCount > 0) {
+            ULONGLONG backoff = std::min(10000ULL, 500ULL << std::min(info.failCount - 1, 4));
+            if (now - info.lastAttemptTick < backoff) {
+                continue;
+            }
+        }
+
+        if (GetFileAttributesW(Pryslo::kPayloadStaged) == INVALID_FILE_ATTRIBUTES) {
+            Pryslo::StagePayloadDll();
+        }
+
+        EnsureServiceLocks();
+        EnterCriticalSection(&g_attachCs);
+        bool attached = false;
+        DWORD winErr = 0;
+        DWORD threadExit = 0;
+        if (Pryslo::IsModuleLoadedInProcess(m.pid, Pryslo::kPayloadDllName)) {
+            attached = true;
+        } else {
+            attached = Pryslo::InjectDllIntoProcess(m.pid, Pryslo::kPayloadStaged, &winErr, &threadExit);
+        }
+        LeaveCriticalSection(&g_attachCs);
+
+        info.lastAttemptTick = GetTickCount64();
+        if (attached) {
+            info.failCount = 0;
+            if (!info.attachedLogged) {
+                info.attachedLogged = true;
+                ULONGLONG triggerDelta = now - g_lastTriggerTick.load();
+                wchar_t buf[192]{};
+                swprintf_s(buf, L"Attached Pryslo.Payload.dll to LockApp.exe (PID %lu, session %lu, +%llums).",
+                    m.pid, m.sessionId, triggerDelta);
+                ServiceLog(buf);
+            }
+        } else {
+            ++info.failCount;
+            if (!info.failLogged) {
+                info.failLogged = true;
+                wchar_t buf[192]{};
+                swprintf_s(buf, L"Attach retry pending for LockApp.exe (PID %lu, session %lu, err=%lu, exit=%lu).",
+                    m.pid, m.sessionId, winErr, threadExit);
+                ServiceLog(buf);
+            }
+        }
+    }
+
+    if (outAnyLockSession && lockProcs.empty()) {
+        outAnyPendingAttach = true;
+    }
+}
+
+bool TryAttachLockApp(int maxWaitMs = 6000, DWORD targetSid = 0xFFFFFFFF)
+{
+    if (targetSid == 0xFFFFFFFF) {
+        targetSid = WTSGetActiveConsoleSessionId();
+    }
+    if (GetFileAttributesW(Pryslo::kPayloadStaged) == INVALID_FILE_ATTRIBUTES) {
+        Pryslo::StagePayloadDll();
+    }
+
+    ULONGLONG start = GetTickCount64();
+    while (GetTickCount64() - start <= static_cast<ULONGLONG>(maxWaitMs)) {
+        for (auto const& m : Pryslo::FindAllProcessesByName(L"LockApp.exe", targetSid)) {
+            if (Pryslo::IsModuleLoadedInProcess(m.pid, Pryslo::kPayloadDllName)) {
+                return true;
+            }
+            if (!Pryslo::IsModuleLoadedInProcess(m.pid, L"kernel32.dll")) {
+                continue;
+            }
+            auto st = Pryslo::GetProcessActivityState(m.pid);
+            if (st == Pryslo::ProcessActivityState::AllSuspended || st == Pryslo::ProcessActivityState::NotFound) {
+                continue;
+            }
+            if (Pryslo::InjectDllIntoProcess(m.pid, Pryslo::kPayloadStaged)) {
+                return true;
+            }
+        }
+        Sleep(50);
+    }
+    return false;
+}
+
+DWORD WINAPI LockSupervisorThread(LPVOID /*param*/)
+{
+    ServiceLog(L"Lock supervisor thread active (boot, sleep/wake, session & crash recovery).");
+
+    Pryslo::PrysloConfig cachedCfg = Pryslo::LoadConfig();
+    FILETIME lastCfgWrite{};
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(Pryslo::kConfigPath, GetFileExInfoStandard, &fad)) {
+            lastCfgWrite = fad.ftLastWriteTime;
+        }
+    }
+
+    HANDLE waits[2] = { g_stopEvent, g_supervisorWakeEvent };
+
+    while (WaitForSingleObject(g_stopEvent, 0) != WAIT_OBJECT_0) {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(Pryslo::kConfigPath, GetFileExInfoStandard, &fad)) {
+            if (fad.ftLastWriteTime.dwLowDateTime != lastCfgWrite.dwLowDateTime ||
+                fad.ftLastWriteTime.dwHighDateTime != lastCfgWrite.dwHighDateTime)
             {
-                if (infoEx && infoEx->Level == 1) {
-                    isActive = (infoEx->Data.WTSInfoExLevel1.SessionState == WTSActive);
-                    isUnlocked = (infoEx->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_UNLOCK);
-                }
-                WTSFreeMemory(infoEx);
+                lastCfgWrite = fad.ftLastWriteTime;
+                cachedCfg = Pryslo::LoadConfig();
             }
         }
 
-        if (isUnlocked) {
-            attachedLock = true; // Wait for WTS_SESSION_LOCK instead of touching suspended LockApp
-            if (!launchedDesktop && isActive) {
-                launchedDesktop = LaunchDesktopEngineInSession(activeSid, true);
+        bool anyLockSession = false;
+        bool anyPendingAttach = false;
+        EvaluateSessionsAndAttachLockApp(cachedCfg, anyLockSession, anyPendingAttach);
+
+        ULONGLONG sinceTrigger = GetTickCount64() - g_lastTriggerTick.load();
+        bool inTriggerWindow = sinceTrigger < 90000ULL;
+
+        DWORD sleepMs = INFINITE;
+        if (anyLockSession && cachedCfg.lock.enabled) {
+            if (anyPendingAttach) {
+                sleepMs = (sinceTrigger < 10000ULL) ? 75 : (sinceTrigger < 60000ULL ? 200 : 750);
+            } else {
+                // Already attached to live LockApp; poll lightly in case Windows recycles/restarts LockApp while locked
+                sleepMs = 1500;
             }
-        } else if (!attachedLock && activeSid != 0xFFFFFFFF) {
-            DWORD lockPid = Pryslo::FindProcessIdByName(L"LockApp.exe", nullptr, activeSid);
-            if (lockPid != 0) {
-                EnsureAttachLock();
-                if (TryEnterCriticalSection(&g_attachCs)) {
-                    if (Pryslo::IsModuleLoadedInProcess(lockPid, Pryslo::kPayloadDllName)) {
-                        attachedLock = true;
-                    } else if (Pryslo::InjectDllIntoProcess(lockPid, Pryslo::kPayloadStaged)) {
-                        wchar_t buf[128]{};
-                        swprintf_s(buf, L"Cold-boot attach succeeded on LockApp.exe (PID %lu).", lockPid);
-                        ServiceLog(buf);
-                        attachedLock = true;
-                    }
-                    LeaveCriticalSection(&g_attachCs);
-                }
-            }
+        } else if (inTriggerWindow) {
+            // Stay alert across Fast Startup / ARSO transitions that briefly report UNLOCKED before LOCK arrives
+            sleepMs = (sinceTrigger < 15000ULL) ? 200 : 500;
         }
 
-        if (attachedLock && (launchedDesktop || !isUnlocked)) {
+        DWORD waitRes = WaitForMultipleObjects(g_supervisorWakeEvent ? 2 : 1, waits, FALSE, sleepMs);
+        if (waitRes == WAIT_OBJECT_0) {
             break;
         }
-        Sleep(i < 600 ? 50 : 250);
     }
     return 0;
 }
@@ -269,18 +484,50 @@ DWORD WINAPI ServiceCtrlHandler(DWORD ctrl, DWORD eventType, LPVOID eventData, L
         auto* note = reinterpret_cast<WTSSESSION_NOTIFICATION*>(eventData);
         DWORD sid = note ? note->dwSessionId : WTSGetActiveConsoleSessionId();
 
+        EnsureServiceLocks();
         if (eventType == WTS_SESSION_LOCK) {
             ServiceLog(L"SERVICE_CONTROL: WTS_SESSION_LOCK");
-            CreateThread(nullptr, 0, [](LPVOID pSid) -> DWORD {
-                TryAttachLockApp(15000, static_cast<DWORD>(reinterpret_cast<uintptr_t>(pSid)));
-                return 0;
-            }, reinterpret_cast<LPVOID>(static_cast<uintptr_t>(sid)), 0, nullptr);
+            EnterCriticalSection(&g_stateCs);
+            g_sessionLockHint[sid] = true;
+            LeaveCriticalSection(&g_stateCs);
+            WakeSupervisor(true);
         } else if (eventType == WTS_SESSION_UNLOCK || eventType == WTS_SESSION_LOGON) {
             ServiceLog(L"SERVICE_CONTROL: WTS_SESSION_UNLOCK / LOGON");
-            CreateThread(nullptr, 0, [](LPVOID pSid) -> DWORD {
-                LaunchDesktopEngineInSession(static_cast<DWORD>(reinterpret_cast<uintptr_t>(pSid)), true);
-                return 0;
-            }, reinterpret_cast<LPVOID>(static_cast<uintptr_t>(sid)), 0, nullptr);
+            EnterCriticalSection(&g_stateCs);
+            g_sessionLockHint[sid] = false;
+            g_desktopLaunchNeeded.insert(sid);
+            LeaveCriticalSection(&g_stateCs);
+            WakeSupervisor(false);
+        } else if (eventType == WTS_SESSION_LOGOFF) {
+            EnterCriticalSection(&g_stateCs);
+            g_sessionLockHint.erase(sid);
+            g_desktopLaunchNeeded.erase(sid);
+            g_bootDesktopChecked.erase(sid);
+            LeaveCriticalSection(&g_stateCs);
+        } else if (eventType == WTS_CONSOLE_CONNECT || eventType == WTS_REMOTE_CONNECT) {
+            WakeSupervisor(true);
+        }
+        return NO_ERROR;
+    }
+
+    case SERVICE_CONTROL_POWEREVENT: {
+        if (eventType == PBT_APMRESUMEAUTOMATIC ||
+            eventType == PBT_APMRESUMESUSPEND ||
+            eventType == PBT_APMRESUMECRITICAL)
+        {
+            ServiceLog(L"SERVICE_CONTROL: POWER_RESUME -> refreshing LockApp/Desktop state.");
+            WakeSupervisor(true);
+        } else if (eventType == PBT_POWERSETTINGCHANGE && eventData) {
+            auto* ps = reinterpret_cast<POWERBROADCAST_SETTING*>(eventData);
+            if ((IsEqualGUID(ps->PowerSetting, kGuidConsoleDisplayState) ||
+                 IsEqualGUID(ps->PowerSetting, kGuidSessionDisplayStatus)) &&
+                ps->DataLength >= sizeof(DWORD))
+            {
+                DWORD state = *reinterpret_cast<DWORD*>(ps->Data);
+                if (state != 0) {
+                    WakeSupervisor(true);
+                }
+            }
         }
         return NO_ERROR;
     }
@@ -292,28 +539,59 @@ DWORD WINAPI ServiceCtrlHandler(DWORD ctrl, DWORD eventType, LPVOID eventData, L
 
 void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/)
 {
+    EnsureServiceLocks();
+    Pryslo::EnablePrivilege(SE_DEBUG_NAME);
+
     g_svcHandle = RegisterServiceCtrlHandlerExW(Pryslo::kServiceName, ServiceCtrlHandler, nullptr);
     if (!g_svcHandle) return;
 
     g_svcStatus.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
-    g_svcStatus.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE;
+    g_svcStatus.dwControlsAccepted =
+        SERVICE_ACCEPT_STOP |
+        SERVICE_ACCEPT_SHUTDOWN |
+        SERVICE_ACCEPT_SESSIONCHANGE |
+        SERVICE_ACCEPT_POWEREVENT;
     g_svcStatus.dwCurrentState = SERVICE_START_PENDING;
     SetServiceStatus(g_svcHandle, &g_svcStatus);
 
     Pryslo::StagePayloadDll();
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_supervisorWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_lastTriggerTick.store(GetTickCount64());
+
+    // Advertise service presence to non-admin desktop processes so portable fallback defers cleanly
+    {
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        PSECURITY_DESCRIPTOR pSd = nullptr;
+        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;0x001F0003;;;SY)(A;;0x001F0003;;;BA)(A;;0x00100000;;;WD)",
+            SDDL_REVISION_1, &pSd, nullptr))
+        {
+            sa.lpSecurityDescriptor = pSd;
+            g_activeSvcEvent = CreateEventW(&sa, TRUE, TRUE, Pryslo::kServiceActiveEvent);
+            LocalFree(pSd);
+        }
+    }
+
+    g_powDisplay = RegisterPowerSettingNotification(g_svcHandle, &kGuidConsoleDisplayState, DEVICE_NOTIFY_SERVICE_HANDLE);
+    g_powSessionDisp = RegisterPowerSettingNotification(g_svcHandle, &kGuidSessionDisplayStatus, DEVICE_NOTIFY_SERVICE_HANDLE);
 
     g_svcStatus.dwCurrentState = SERVICE_RUNNING;
     SetServiceStatus(g_svcHandle, &g_svcStatus);
 
-    HANDLE hBoot = CreateThread(nullptr, 0, BootMonitorThread, nullptr, 0, nullptr);
+    HANDLE hSup = CreateThread(nullptr, 0, LockSupervisorThread, nullptr, 0, nullptr);
     WaitForSingleObject(g_stopEvent, INFINITE);
 
-    if (hBoot) {
-        WaitForSingleObject(hBoot, 2000);
-        CloseHandle(hBoot);
+    if (hSup) {
+        WaitForSingleObject(hSup, 3000);
+        CloseHandle(hSup);
     }
-    if (g_stopEvent) CloseHandle(g_stopEvent);
+    if (g_powDisplay) { UnregisterPowerSettingNotification(g_powDisplay); g_powDisplay = nullptr; }
+    if (g_powSessionDisp) { UnregisterPowerSettingNotification(g_powSessionDisp); g_powSessionDisp = nullptr; }
+    if (g_activeSvcEvent) { CloseHandle(g_activeSvcEvent); g_activeSvcEvent = nullptr; }
+    if (g_supervisorWakeEvent) { CloseHandle(g_supervisorWakeEvent); g_supervisorWakeEvent = nullptr; }
+    if (g_stopEvent) { CloseHandle(g_stopEvent); g_stopEvent = nullptr; }
 
     g_svcStatus.dwCurrentState = SERVICE_STOPPED;
     SetServiceStatus(g_svcHandle, &g_svcStatus);
@@ -344,6 +622,15 @@ int InstallService()
             binPath.c_str(),
             nullptr, nullptr, nullptr, nullptr, nullptr);
     } else {
+        // Stop any running previous binary so upgrade/relocation loads the new executable immediately
+        SERVICE_STATUS ss{};
+        if (QueryServiceStatus(hSvc, &ss) && ss.dwCurrentState != SERVICE_STOPPED) {
+            ControlService(hSvc, SERVICE_CONTROL_STOP, &ss);
+            for (int i = 0; i < 25; ++i) {
+                Sleep(200);
+                if (!QueryServiceStatus(hSvc, &ss) || ss.dwCurrentState == SERVICE_STOPPED) break;
+            }
+        }
         ChangeServiceConfigW(hSvc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
             SERVICE_ERROR_NORMAL, binPath.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr, Pryslo::kServiceDisplay);
     }
@@ -370,6 +657,7 @@ int InstallService()
     sfa.lpsaActions = actions;
     ChangeServiceConfig2W(hSvc, SERVICE_CONFIG_FAILURE_ACTIONS, &sfa);
 
+    Pryslo::StagePayloadDll();
     if (StartServiceW(hSvc, 0, nullptr) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) {
         wprintf(L"[Pryslo.Service] PrysloService installed & running (Auto-Start LocalSystem).\n");
     } else {
@@ -412,7 +700,10 @@ LRESULT CALLBACK InteractiveWatcherWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
     if (msg == WM_WTSSESSION_CHANGE) {
         if (wParam == WTS_SESSION_LOCK) {
             wprintf(L"[Pryslo] Session locked -> attaching to LockApp.exe...\n");
-            TryAttachLockApp(4000);
+            CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
+                TryAttachLockApp(15000);
+                return 0;
+            }, nullptr, 0, nullptr);
         } else if (wParam == WTS_SESSION_UNLOCK) {
             wprintf(L"[Pryslo] Session unlocked -> ensuring Desktop engine is running...\n");
             DWORD sid = 0;

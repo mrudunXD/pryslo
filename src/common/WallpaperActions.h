@@ -3,6 +3,7 @@
 #include "Config.h"
 #include "JsonConfig.h"
 #include "PosterHelper.h"
+#include "SceneCatalog.h"
 #include "SecurityHelper.h"
 #include "VideoPicker.h"
 
@@ -91,7 +92,13 @@ inline int RunElevatedServiceCommand(const wchar_t* flag, std::wstring* outMsg =
 
 inline bool ApplyLockWallpaperSource(const wchar_t* srcPath, bool noPoster, std::wstring* outMsg = nullptr)
 {
-    if (!srcPath || GetFileAttributesW(srcPath) == INVALID_FILE_ATTRIBUTES) {
+    if (!srcPath) {
+        if (outMsg) *outMsg = L"Source path not found.";
+        return false;
+    }
+
+    const SceneMeta* scene = FindSceneByIdOrSlug(srcPath);
+    if (!scene && GetFileAttributesW(srcPath) == INVALID_FILE_ATTRIBUTES) {
         if (outMsg) *outMsg = L"Source path not found.";
         return false;
     }
@@ -101,7 +108,12 @@ inline bool ApplyLockWallpaperSource(const wchar_t* srcPath, bool noPoster, std:
     cfg.lock.enabled = true;
 
     std::wstring posterSource;
-    if (IsDirectoryPath(srcPath)) {
+    if (scene) {
+        cfg.lock.sourceMode = L"file";
+        cfg.lock.videoPath = scene->uri;
+        posterSource = scene->uri;
+        if (outMsg) *outMsg = std::wstring(L"Lock Screen interactive scene set to ") + scene->title + L".";
+    } else if (IsDirectoryPath(srcPath)) {
         auto vids = EnumerateFolderVideos(srcPath);
         if (vids.empty()) {
             if (outMsg) *outMsg = L"No supported videos (.mp4/.mkv/.mov/.webm) found in folder.";
@@ -115,11 +127,29 @@ inline bool ApplyLockWallpaperSource(const wchar_t* srcPath, bool noPoster, std:
             *outMsg = L"Configured Lock Screen folder playlist (" + std::to_wstring(vids.size()) + L" videos).";
         }
     } else {
-        if (!CopyFileW(srcPath, kLockVideoPath, FALSE)) {
-            if (outMsg) *outMsg = L"Failed copying lock video (err=" + std::to_wstring(GetLastError()) + L").";
-            return false;
+        if (_wcsicmp(srcPath, kLockVideoPath) != 0) {
+            bool copied = (CopyFileW(srcPath, kLockVideoPath, FALSE) != FALSE);
+            if (!copied) {
+                DWORD err = GetLastError();
+                if (err == ERROR_SHARING_VIOLATION || err == ERROR_USER_MAPPED_FILE) {
+                    for (auto const& m : FindAllProcessesByName(L"LockApp.exe")) {
+                        HANDLE hProc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, m.pid);
+                        if (hProc) {
+                            TerminateProcess(hProc, 0);
+                            WaitForSingleObject(hProc, 2000);
+                            CloseHandle(hProc);
+                        }
+                    }
+                    copied = (CopyFileW(srcPath, kLockVideoPath, FALSE) != FALSE);
+                }
+            }
+            if (!copied) {
+                if (outMsg) *outMsg = L"Failed copying lock video (err=" + std::to_wstring(GetLastError()) + L").";
+                return false;
+            }
         }
         GrantAppContainerAccess(kLockVideoPath, false, GENERIC_READ | GENERIC_EXECUTE);
+        GrantUsersAccess(kLockVideoPath, false, GENERIC_READ | GENERIC_WRITE | DELETE);
 
         wchar_t localAppData[MAX_PATH]{};
         if (GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH) > 0) {
@@ -127,9 +157,8 @@ inline bool ApplyLockWallpaperSource(const wchar_t* srcPath, bool noPoster, std:
             if (!CopyFileW(srcPath, lockAppMp4.c_str(), FALSE)) {
                 DWORD err = GetLastError();
                 if (err == ERROR_SHARING_VIOLATION || err == ERROR_USER_MAPPED_FILE) {
-                    DWORD pid = FindProcessIdByName(L"LockApp.exe");
-                    if (pid != 0) {
-                        HANDLE hProc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+                    for (auto const& m : FindAllProcessesByName(L"LockApp.exe")) {
+                        HANDLE hProc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, m.pid);
                         if (hProc) {
                             TerminateProcess(hProc, 0);
                             WaitForSingleObject(hProc, 2000);
@@ -143,13 +172,14 @@ inline bool ApplyLockWallpaperSource(const wchar_t* srcPath, bool noPoster, std:
 
         cfg.lock.sourceMode = L"file";
         cfg.lock.videoPath = kLockVideoPath;
-        posterSource = srcPath;
+        posterSource = kLockVideoPath;
         if (outMsg) *outMsg = L"Lock Screen live wallpaper updated.";
     }
 
     if (!noPoster && !posterSource.empty()) {
         if (ExtractVideoPosterFrame(posterSource.c_str(), kLockPosterPath)) {
             GrantAppContainerAccess(kLockPosterPath, false, GENERIC_READ);
+            GrantUsersAccess(kLockPosterPath, false, GENERIC_READ | GENERIC_WRITE | DELETE);
             SetSystemLockScreenPoster(kLockPosterPath);
         }
     }
@@ -164,7 +194,13 @@ inline bool ApplyLockWallpaperSource(const wchar_t* srcPath, bool noPoster, std:
 
 inline bool ApplyDesktopWallpaperSource(const wchar_t* srcPath, const wchar_t* monitorId, bool noPoster, std::wstring* outMsg = nullptr)
 {
-    if (!srcPath || GetFileAttributesW(srcPath) == INVALID_FILE_ATTRIBUTES) {
+    if (!srcPath) {
+        if (outMsg) *outMsg = L"Source path not found.";
+        return false;
+    }
+
+    const SceneMeta* scene = FindSceneByIdOrSlug(srcPath);
+    if (!scene && GetFileAttributesW(srcPath) == INVALID_FILE_ATTRIBUTES) {
         if (outMsg) *outMsg = L"Source path not found.";
         return false;
     }
@@ -175,7 +211,21 @@ inline bool ApplyDesktopWallpaperSource(const wchar_t* srcPath, const wchar_t* m
     cfg.desktopExtra.syncWithLock = false;
 
     std::wstring posterSource;
-    if (IsDirectoryPath(srcPath)) {
+    if (scene) {
+        if (monitorId && monitorId[0]) {
+            std::wstring monKey(monitorId);
+            if (monKey.rfind(L"\\\\.\\", 0) != 0) {
+                monKey = L"\\\\.\\" + monKey;
+            }
+            cfg.desktopExtra.monitorVideos[monKey] = scene->uri;
+            if (outMsg) *outMsg = L"Mapped monitor " + monKey + L" interactive scene (" + scene->title + L").";
+        } else {
+            cfg.desktop.sourceMode = L"file";
+            cfg.desktop.videoPath = scene->uri;
+            posterSource = scene->uri;
+            if (outMsg) *outMsg = std::wstring(L"Desktop interactive scene set to ") + scene->title + L".";
+        }
+    } else if (IsDirectoryPath(srcPath)) {
         auto vids = EnumerateFolderVideos(srcPath);
         if (vids.empty()) {
             if (outMsg) *outMsg = L"No supported videos found in folder.";

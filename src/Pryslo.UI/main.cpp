@@ -1222,6 +1222,19 @@ private:
                 Invalidate();
             });
             y += 66.0f;
+        } else if (cfg.lock.enabled) {
+            DWORD noLock = 0, sz = sizeof(noLock);
+            if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\Personalization",
+                L"NoLockScreen", RRF_RT_REG_DWORD, nullptr, &noLock, &sz) == ERROR_SUCCESS && noLock == 1)
+            {
+                D2D1_RECT_F br{ x, y, x + w, y + 54.0f };
+                FillRR(br, 6.0f, C(0xFFD60A, 0.09f));
+                StrokeRR(br, 6.0f, C(0xFFD60A, 0.25f));
+                DrawTxt(L"\uE7BA", m_fIcon.Get(), { x + 12.0f, y, x + 38.0f, y + 54.0f }, C(0xFFD60A), DWRITE_TEXT_ALIGNMENT_CENTER);
+                DrawTxt(L"Windows Lock Screen is disabled by policy (NoLockScreen = 1)", m_fBody.Get(), { x + 44.0f, y + 8.0f, x + w - 20.0f, y + 26.0f }, C(0xFFFFFF));
+                DrawTxt(L"Windows skips LockApp directly to Sign-In; only your static lock poster can be shown.", m_fSub.Get(), { x + 44.0f, y + 27.0f, x + w - 20.0f, y + 46.0f }, C(0xFFFFFF, 0.6f));
+                y += 66.0f;
+            }
         }
 
         // Side-by-side Live Stage Cards

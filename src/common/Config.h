@@ -12,6 +12,7 @@ namespace Pryslo {
 
 inline constexpr wchar_t kServiceName[]       = L"PrysloService";
 inline constexpr wchar_t kServiceDisplay[]    = L"Pryslo Live Wallpaper Service";
+inline constexpr wchar_t kServiceActiveEvent[] = L"Global\\PrysloServiceActive";
 
 inline constexpr wchar_t kDataDir[]           = L"C:\\ProgramData\\Pryslo";
 inline constexpr wchar_t kLogsDir[]           = L"C:\\ProgramData\\Pryslo\\logs";

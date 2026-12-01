@@ -55,6 +55,18 @@ extern "C" HRESULT STDAPICALLTYPE DllCanUnloadNow()
 
 using PFN_INITIALIZE_XAML_DIAGNOSTICS_EX = decltype(&InitializeXamlDiagnosticsEx);
 
+static bool s_loggedInitErr = false;
+
+static bool IsCurrentProcessLockApp()
+{
+    wchar_t exePath[MAX_PATH]{};
+    if (!GetModuleFileNameW(nullptr, exePath, MAX_PATH)) return false;
+    const wchar_t* base = wcsrchr(exePath, L'\\');
+    if (const wchar_t* slash = wcsrchr(base ? base : exePath, L'/')) base = slash;
+    base = base ? (base + 1) : exePath;
+    return _wcsicmp(base, L"LockApp.exe") == 0;
+}
+
 extern "C" HRESULT WINAPI InitializePrysloTap()
 {
     HMODULE hWux = GetModuleHandleW(L"Windows.UI.Xaml.dll");
@@ -76,22 +88,40 @@ extern "C" HRESULT WINAPI InitializePrysloTap()
         return HRESULT_FROM_WIN32(GetLastError());
     }
 
-    HRESULT hr = pfnInit(
+    static constexpr const wchar_t* kConnNames[] = {
         L"VisualDiagConnection1",
-        GetCurrentProcessId(),
-        L"",
-        dllPath,
-        Pryslo::CLSID_PrysloTap,
-        nullptr);
+        L"VisualDiagConnection2",
+        L"VisualDiagConnection3",
+        L"VisualDiagConnection4"
+    };
 
-    if (SUCCEEDED(hr)) {
-        Pryslo::LogToFile(Pryslo::kPayloadLogPath, L"Payload", L"InitializeXamlDiagnosticsEx succeeded.");
-    } else {
+    HRESULT lastHr = E_FAIL;
+    for (const wchar_t* conn : kConnNames) {
+        HRESULT hr = pfnInit(
+            conn,
+            GetCurrentProcessId(),
+            L"",
+            dllPath,
+            Pryslo::CLSID_PrysloTap,
+            nullptr);
+        if (SUCCEEDED(hr)) {
+            Pryslo::LogToFile(Pryslo::kPayloadLogPath, L"Payload", L"InitializeXamlDiagnosticsEx succeeded.");
+            return hr;
+        }
+        lastHr = hr;
+        // 0x80070490 (ERROR_NOT_FOUND): UI XAML diagnostics endpoint not yet created -> wait and retry Connection1
+        if (hr == static_cast<HRESULT>(0x80070490L)) {
+            break;
+        }
+    }
+
+    if (!s_loggedInitErr) {
+        s_loggedInitErr = true;
         wchar_t buf[128]{};
-        swprintf_s(buf, L"InitializeXamlDiagnosticsEx failed: 0x%08X", hr);
+        swprintf_s(buf, L"InitializeXamlDiagnosticsEx waiting/retrying: 0x%08X", lastHr);
         Pryslo::LogToFile(Pryslo::kPayloadLogPath, L"Payload", buf);
     }
-    return hr;
+    return lastHr;
 }
 
 static std::atomic<bool> s_initStarted{ false };
@@ -102,14 +132,17 @@ static DWORD WINAPI InitThreadProc(LPVOID /*param*/)
     if (s_initStarted.exchange(true)) {
         return 0;
     }
-    for (int i = 0; i < 120; ++i) {
+
+    // Wait up to ~60s across slow HDDs / cold boots / Defender scans for Windows.UI.Xaml.dll & UI thread readiness
+    for (int i = 0; i < 420; ++i) {
         if (GetModuleHandleW(L"Windows.UI.Xaml.dll") != nullptr) {
             if (SUCCEEDED(InitializePrysloTap())) {
                 return 0;
             }
         }
-        Sleep(25);
+        Sleep(i < 120 ? 25 : (i < 240 ? 100 : 250));
     }
+    Pryslo::LogToFile(Pryslo::kPayloadLogPath, L"Payload", L"Timed out waiting for XAML Diagnostics endpoint (60s).");
     return 0;
 }
 
@@ -122,12 +155,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpRese
         g_hModule = hModule;
         DisableThreadLibraryCalls(hModule);
 
-        wchar_t exePath[MAX_PATH]{};
-        if (GetModuleFileNameW(nullptr, exePath, MAX_PATH)) {
-            if (wcsstr(exePath, L"LockApp.exe") != nullptr) {
-                HANDLE hThread = CreateThread(nullptr, 0, InitThreadProc, nullptr, 0, nullptr);
-                if (hThread) CloseHandle(hThread);
-            }
+        if (IsCurrentProcessLockApp()) {
+            HANDLE hThread = CreateThread(nullptr, 0, InitThreadProc, nullptr, 0, nullptr);
+            if (hThread) CloseHandle(hThread);
         }
     }
     return TRUE;

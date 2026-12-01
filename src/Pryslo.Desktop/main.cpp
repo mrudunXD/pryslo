@@ -8,6 +8,8 @@
 #include <shellapi.h>
 #include <wtsapi32.h>
 #include <windows.h>
+#include <atomic>
+#include <thread>
 
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "wtsapi32.lib")
@@ -28,6 +30,104 @@ HPOWERNOTIFY g_powDisplay = nullptr;
 HPOWERNOTIFY g_powSaver = nullptr;
 NOTIFYICONDATAW g_nid{};
 bool g_trayAdded = false;
+HANDLE g_lockFallbackCancelEvent = nullptr;
+std::atomic<bool> g_lockFallbackActive{ false };
+std::thread g_lockFallbackThread;
+
+void CancelLockAppFallback()
+{
+    if (g_lockFallbackCancelEvent) {
+        SetEvent(g_lockFallbackCancelEvent);
+    }
+}
+
+void JoinLockAppFallback()
+{
+    CancelLockAppFallback();
+    if (g_lockFallbackThread.joinable()) {
+        g_lockFallbackThread.join();
+    }
+}
+
+// Portable / non-admin fallback: when PrysloService isn't running, try same-session LockApp attach on lock/resume
+void TriggerLockAppFallbackIfNoService()
+{
+    if (HANDLE hSvc = OpenEventW(SYNCHRONIZE, FALSE, Pryslo::kServiceActiveEvent)) {
+        CloseHandle(hSvc);
+        return; // System service handles LockApp cleanly
+    }
+
+    auto cfg = Pryslo::LoadConfig();
+    if (!cfg.lock.enabled) return;
+
+    if (g_lockFallbackActive.exchange(true)) return;
+    if (g_lockFallbackThread.joinable()) {
+        g_lockFallbackThread.join();
+    }
+    if (g_lockFallbackCancelEvent) ResetEvent(g_lockFallbackCancelEvent);
+
+    g_lockFallbackThread = std::thread([]() {
+        DWORD mySid = 0;
+        ProcessIdToSessionId(GetCurrentProcessId(), &mySid);
+
+        if (GetFileAttributesW(Pryslo::kPayloadStaged) == INVALID_FILE_ATTRIBUTES) {
+            Pryslo::StagePayloadDll();
+        }
+        std::wstring dllPath = (GetFileAttributesW(Pryslo::kPayloadStaged) != INVALID_FILE_ATTRIBUTES)
+            ? std::wstring(Pryslo::kPayloadStaged)
+            : Pryslo::GetSiblingPath(Pryslo::kPayloadDllName);
+
+        bool loggedDenied = false;
+        ULONGLONG start = GetTickCount64();
+        while ((GetTickCount64() - start) < 45000ULL) {
+            if (g_lockFallbackCancelEvent &&
+                WaitForSingleObject(g_lockFallbackCancelEvent, 0) == WAIT_OBJECT_0)
+            {
+                break;
+            }
+            if (HANDLE hSvc = OpenEventW(SYNCHRONIZE, FALSE, Pryslo::kServiceActiveEvent)) {
+                CloseHandle(hSvc);
+                break; // Service came up
+            }
+
+            for (auto const& m : Pryslo::FindAllProcessesByName(L"LockApp.exe", mySid)) {
+                if (Pryslo::IsModuleLoadedInProcess(m.pid, Pryslo::kPayloadDllName)) {
+                    g_lockFallbackActive.store(false);
+                    return;
+                }
+                if (!Pryslo::IsModuleLoadedInProcess(m.pid, L"kernel32.dll")) {
+                    continue;
+                }
+                auto act = Pryslo::GetProcessActivityState(m.pid);
+                if (act == Pryslo::ProcessActivityState::AllSuspended ||
+                    act == Pryslo::ProcessActivityState::NotFound)
+                {
+                    continue;
+                }
+                DWORD winErr = 0;
+                if (Pryslo::InjectDllIntoProcess(m.pid, dllPath, &winErr)) {
+                    Pryslo::LogToFile(Pryslo::kDesktopLogPath, L"Desktop", L"Fallback attach succeeded on LockApp.exe.");
+                    g_lockFallbackActive.store(false);
+                    return;
+                }
+                if (winErr == ERROR_ACCESS_DENIED && !loggedDenied) {
+                    loggedDenied = true;
+                    Pryslo::LogToFile(Pryslo::kDesktopLogPath, L"Desktop",
+                        L"LockApp fallback attach requires PrysloService (ACCESS_DENIED).");
+                    g_lockFallbackActive.store(false);
+                    return;
+                }
+            }
+
+            if (g_lockFallbackCancelEvent) {
+                if (WaitForSingleObject(g_lockFallbackCancelEvent, 100) == WAIT_OBJECT_0) break;
+            } else {
+                Sleep(100);
+            }
+        }
+        g_lockFallbackActive.store(false);
+    });
+}
 
 void AddTrayIcon(HWND hwnd, HINSTANCE hInst)
 {
@@ -148,16 +248,21 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (g_mgr) g_mgr->OnDisplayChanged();
         return 0;
     case WM_WTSSESSION_CHANGE:
-        if (g_mgr) {
-            if (wParam == WTS_SESSION_LOCK) g_mgr->OnSessionLockChanged(true);
-            else if (wParam == WTS_SESSION_UNLOCK) g_mgr->OnSessionLockChanged(false);
-            else if (wParam == WTS_REMOTE_CONNECT) g_mgr->OnRemoteSessionChanged(true);
+        if (wParam == WTS_SESSION_LOCK) {
+            if (g_mgr) g_mgr->OnSessionLockChanged(true);
+            TriggerLockAppFallbackIfNoService();
+        } else if (wParam == WTS_SESSION_UNLOCK) {
+            CancelLockAppFallback();
+            if (g_mgr) g_mgr->OnSessionLockChanged(false);
+        } else if (g_mgr) {
+            if (wParam == WTS_REMOTE_CONNECT) g_mgr->OnRemoteSessionChanged(true);
             else if (wParam == WTS_REMOTE_DISCONNECT) g_mgr->OnRemoteSessionChanged(false);
         }
         return 0;
     case WM_POWERBROADCAST:
         if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
             if (g_mgr) g_mgr->OnDisplayChanged();
+            TriggerLockAppFallbackIfNoService();
             return TRUE;
         }
         if (wParam == PBT_POWERSETTINGCHANGE && lParam) {
@@ -227,6 +332,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
 
     AddTrayIcon(hMsg, hInst);
     WTSRegisterSessionNotification(hMsg, NOTIFY_FOR_THIS_SESSION);
+    g_lockFallbackCancelEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_powDisplay = RegisterPowerSettingNotification(hMsg, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
     g_powSaver   = RegisterPowerSettingNotification(hMsg, &GUID_POWER_SAVING_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE);
 
@@ -245,6 +351,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
         DispatchMessageW(&msg);
     }
 
+    JoinLockAppFallback();
+    if (g_lockFallbackCancelEvent) {
+        CloseHandle(g_lockFallbackCancelEvent);
+        g_lockFallbackCancelEvent = nullptr;
+    }
     KillTimer(hMsg, kTimerOcclusion);
     if (g_powDisplay) UnregisterPowerSettingNotification(g_powDisplay);
     if (g_powSaver) UnregisterPowerSettingNotification(g_powSaver);

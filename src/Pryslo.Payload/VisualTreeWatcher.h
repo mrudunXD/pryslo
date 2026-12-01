@@ -1,6 +1,8 @@
 #pragma once
 
+#include "../common/InteractiveSceneRenderer.h"
 #include "../common/JsonConfig.h"
+#include "../common/SceneCatalog.h"
 
 #include <unknwn.h>
 #include <ocidl.h>
@@ -24,6 +26,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace Pryslo {
@@ -45,11 +48,59 @@ struct FrameServerSurface {
     std::atomic<ULONGLONG> lastPresentTick{ 0 };
     std::atomic<int> targetFps{ 0 };
     std::atomic<bool> paused{ false };
+    std::atomic<bool> stopped{ false };
+    std::atomic<bool> firstFramePresented{ false };
+    std::atomic<int> errorCount{ 0 };
     std::atomic<uint32_t> width{ 1920 };
     std::atomic<uint32_t> height{ 1080 };
     float scaleX{ 1.0f };
     float scaleY{ 1.0f };
     std::wstring stretch{ L"fill" };
+};
+
+struct LockSceneSurface {
+    Microsoft::WRL::ComPtr<ID3D11Device> d3dDevice;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> d3dContext;
+    Microsoft::WRL::ComPtr<IDXGISwapChain1> swapChain;
+    Microsoft::WRL::ComPtr<IDXGISwapChain2> swapChain2;
+    std::unique_ptr<InteractiveSceneRenderer> renderer;
+    std::mutex renderMutex;
+    std::atomic<int> sceneId{ 0 };
+    std::atomic<float> speed{ 1.0f };
+    std::atomic<int> targetFps{ 0 };
+    std::atomic<bool> paused{ false };
+    std::atomic<bool> stop{ false };
+    std::atomic<bool> firstFramePresented{ false };
+    std::atomic<bool> deviceLost{ false };
+    std::atomic<uint32_t> width{ 1920 };
+    std::atomic<uint32_t> height{ 1080 };
+    float scaleX{ 1.0f };
+    float scaleY{ 1.0f };
+    HANDLE wakeEvent{ nullptr };
+    std::thread renderThread;
+
+    ~LockSceneSurface()
+    {
+        stop.store(true);
+        paused.store(false);
+        if (wakeEvent) SetEvent(wakeEvent);
+        if (renderThread.joinable()) renderThread.join();
+        if (wakeEvent) CloseHandle(wakeEvent);
+        if (renderer) renderer->Shutdown();
+    }
+};
+
+struct WatchedHost {
+    winrt::weak_ref<winrt::Windows::UI::Xaml::Controls::Panel> panel;
+    winrt::weak_ref<winrt::Windows::UI::Xaml::Controls::Image> targetImage;
+    bool hooksAttached{ false };
+};
+
+enum class ActiveLockMode {
+    None,
+    Scene,
+    VideoNative,
+    VideoFrameServer
 };
 
 class VisualTreeWatcher : public winrt::implements<
@@ -87,7 +138,13 @@ private:
     }
 
     void QueueInjectForImage(const winrt::Windows::UI::Xaml::Controls::Image& targetImage);
+    void RegisterCandidateHost(const winrt::Windows::UI::Xaml::Controls::Panel& panel, const winrt::Windows::UI::Xaml::Controls::Image& targetImage);
     void InjectIntoPanel(const winrt::Windows::UI::Xaml::Controls::Image& targetImage);
+    void ClearInjectedLayers();
+    void ReinjectAll(const wchar_t* reason);
+    void ScheduleTreeScan(const winrt::Windows::UI::Core::CoreDispatcher& dispatcher);
+    void ScanVisualTree(bool allowFallbackFullScreenImage);
+    void ScheduleMediaRetry(const winrt::Windows::UI::Core::CoreDispatcher& dispatcher);
     void HookAppLifecycle(const winrt::Windows::UI::Core::CoreDispatcher& dispatcher);
     void UpdatePlaybackState(const wchar_t* reason);
     void RefreshSettingsIfChanged();
@@ -97,9 +154,19 @@ private:
     winrt::Windows::Media::Core::MediaSource CreateSourceFromSettings(const PrysloConfig& cfg, FILETIME* outStamp);
     bool AttachFrameServerSwapChain(
         const winrt::Windows::UI::Xaml::Controls::SwapChainPanel& panel,
+        const winrt::Windows::UI::Xaml::FrameworkElement& visualPlayer,
+        const std::vector<winrt::Windows::UI::Xaml::Controls::Image>& bgImages,
         const winrt::Windows::Media::Playback::MediaPlayer& mp,
         int targetFps,
         const std::wstring& stretch,
+        uint32_t panelW,
+        uint32_t panelH);
+    bool AttachInteractiveSceneSwapChain(
+        const winrt::Windows::UI::Xaml::Controls::SwapChainPanel& panel,
+        const winrt::Windows::UI::Xaml::FrameworkElement& visualPlayer,
+        SceneId sceneId,
+        float speed,
+        int targetFps,
         uint32_t panelW,
         uint32_t panelH);
     void ReleaseDiagnosticsReference(InstanceHandle handle);
@@ -113,11 +180,22 @@ private:
     FILETIME m_lastVideoTime{};
     size_t m_playlistIdx{ 0 };
 
+    ActiveLockMode m_activeMode{ ActiveLockMode::None };
+    std::wstring m_activeVideoPath;
+    std::wstring m_activeSourceMode;
+    std::wstring m_activeFolderPath;
+    std::wstring m_activeStretch;
+    bool m_forceNativeVideo{ false };
+    int m_mediaRetryCount{ 0 };
+    int m_treeScanCount{ 0 };
+
+    std::vector<WatchedHost> m_watchedHosts;
     std::vector<winrt::Windows::Media::Playback::MediaPlayer> m_mediaPlayers;
     std::vector<winrt::Windows::UI::Xaml::FrameworkElement> m_playerVisuals;
     std::vector<winrt::Windows::UI::Xaml::Shapes::Rectangle> m_dimLayers;
     std::vector<winrt::Windows::UI::Xaml::Controls::Image> m_bgImages;
     std::vector<std::shared_ptr<FrameServerSurface>> m_frameServers;
+    std::vector<std::shared_ptr<LockSceneSurface>> m_sceneSurfaces;
 
     bool m_windowVisible{ true };
     bool m_lifecycleHooked{ false };
@@ -127,6 +205,8 @@ private:
     winrt::event_token m_energyToken{};
     winrt::Windows::UI::Core::CoreWindow m_coreWindow{ nullptr };
     winrt::Windows::UI::Xaml::DispatcherTimer m_trimTimer{ nullptr };
+    winrt::Windows::UI::Xaml::DispatcherTimer m_treeScanTimer{ nullptr };
+    winrt::Windows::UI::Xaml::DispatcherTimer m_retryTimer{ nullptr };
 };
 
 class TapSite : public winrt::implements<TapSite, IObjectWithSite>
