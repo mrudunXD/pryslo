@@ -2,7 +2,9 @@
 
 #include "../common/Config.h"
 #include "../common/JsonConfig.h"
+#include "../common/SceneCatalog.h"
 #include "../common/SecurityHelper.h"
+#include "../common/ThemePackHelper.h"
 #include "../common/VideoPicker.h"
 #include "../common/VirtualDesktopHelper.h"
 #include "../common/WallpaperActions.h"
@@ -30,6 +32,9 @@ struct MonitorRow {
 struct LibraryItem {
     std::wstring name;
     std::wstring path;
+    bool isScene = false;
+    std::wstring badge;
+    std::wstring subtitle;
 };
 
 struct StudioState {
@@ -112,9 +117,10 @@ struct StudioState {
     void Refresh(bool includeLogsAndLibrary = true)
     {
         config = Pryslo::LoadConfig();
-        lockPid = Pryslo::FindProcessIdByName(L"LockApp.exe");
+        DWORD mySid = Pryslo::GetCurrentSessionId();
+        lockPid = Pryslo::FindProcessIdByName(L"LockApp.exe", nullptr, mySid);
         lockAttached = (lockPid != 0) && Pryslo::IsModuleLoadedInProcess(lockPid, Pryslo::kPayloadDllName);
-        desktopPid = Pryslo::FindProcessIdByName(Pryslo::kDesktopExeName);
+        desktopPid = Pryslo::FindProcessIdByName(Pryslo::kDesktopExeName, nullptr, mySid);
         desktopMemMB = GetProcessWorkingSetMB(desktopPid);
 
         serviceRunning = false;
@@ -140,9 +146,6 @@ struct StudioState {
         desktopPreviewPath = config.desktopExtra.syncWithLock ? lockPreviewPath : FirstFolderPreview(config.desktop);
 
         monitors.clear();
-        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR, HDC, LPRECT, LPARAM lp) -> BOOL {
-            return TRUE;
-        }, 0);
         EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hMon, HDC, LPRECT, LPARAM lp) -> BOOL {
             MONITORINFOEXW mi{};
             mi.cbSize = sizeof(mi);
@@ -169,12 +172,16 @@ struct StudioState {
     void RefreshLibrary()
     {
         library.clear();
+        for (const auto& sc : Pryslo::kBuiltInScenes) {
+            library.push_back({ sc.title, sc.uri, true, sc.badge, sc.subtitle });
+        }
+
         auto addUnique = [&](const std::wstring& p) {
-            if (p.empty() || GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+            if (p.empty() || Pryslo::IsSceneUri(p) || GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) return;
             for (auto const& ex : library) {
                 if (_wcsicmp(ex.path.c_str(), p.c_str()) == 0) return;
             }
-            library.push_back({ BaseName(p), p });
+            library.push_back({ BaseName(p), p, false, L"", L"" });
         };
 
         PWSTR vidDir = nullptr;
@@ -207,7 +214,7 @@ struct StudioState {
     void SaveAndNotify()
     {
         Pryslo::SaveConfig(config);
-        if (Pryslo::FindProcessIdByName(Pryslo::kDesktopExeName) != 0) {
+        if (Pryslo::FindProcessIdByName(Pryslo::kDesktopExeName, nullptr, Pryslo::GetCurrentSessionId()) != 0) {
             Pryslo::NotifyDesktopReload();
         } else if (config.desktop.enabled || config.desktopExtra.syncWithLock) {
             Pryslo::LaunchSiblingDetached(Pryslo::kDesktopExeName);
@@ -216,7 +223,7 @@ struct StudioState {
         desktopPreviewPath = config.desktopExtra.syncWithLock ? lockPreviewPath : FirstFolderPreview(config.desktop);
     }
 
-    std::wstring ApplyTarget(const std::wstring& target, const std::wstring& path, const std::wstring& keyOrMon = L"")
+    static std::wstring ApplyTargetStatic(const std::wstring& target, const std::wstring& path, const std::wstring& keyOrMon = L"")
     {
         std::wstring msg;
         if (target == L"lock") {
@@ -231,14 +238,23 @@ struct StudioState {
             cfg.desktopExtra.syncWithLock = false;
             cfg.desktopExtra.virtualDesktopVideos[keyOrMon] = path;
             Pryslo::SaveConfig(cfg);
-            if (Pryslo::FindProcessIdByName(Pryslo::kDesktopExeName) != 0) Pryslo::NotifyDesktopReload();
-            else Pryslo::LaunchSiblingDetached(Pryslo::kDesktopExeName);
+            if (Pryslo::FindProcessIdByName(Pryslo::kDesktopExeName, nullptr, Pryslo::GetCurrentSessionId()) != 0) {
+                Pryslo::NotifyDesktopReload();
+            } else {
+                Pryslo::LaunchSiblingDetached(Pryslo::kDesktopExeName);
+            }
             msg = L"Assigned wallpaper to Virtual Desktop!";
         } else if (target == L"both") {
             Pryslo::ApplyLockWallpaperSource(path.c_str(), false, &msg);
             Pryslo::ApplyDesktopWallpaperSource(path.c_str(), nullptr, false, &msg);
             msg = L"Applied video to Lock Screen + Desktop!";
         }
+        return msg;
+    }
+
+    std::wstring ApplyTarget(const std::wstring& target, const std::wstring& path, const std::wstring& keyOrMon = L"")
+    {
+        std::wstring msg = ApplyTargetStatic(target, path, keyOrMon);
         Refresh(true);
         return msg;
     }
@@ -272,6 +288,52 @@ struct StudioState {
                 if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &pszPath)) && pszPath) {
                     std::wstring out(pszPath);
                     CoTaskMemFree(pszPath);
+                    return out;
+                }
+            }
+        }
+        return {};
+    }
+
+    static std::wstring ShowPackDialog(HWND owner, bool saveMode)
+    {
+        if (saveMode) {
+            Microsoft::WRL::ComPtr<IFileSaveDialog> dlg;
+            if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return {};
+            static const COMDLG_FILTERSPEC filters[] = {
+                { L"Pryslo Setup Pack (*.pryslo)", L"*.pryslo" }
+            };
+            dlg->SetFileTypes(ARRAYSIZE(filters), filters);
+            dlg->SetDefaultExtension(L"pryslo");
+            dlg->SetFileName(L"my-pryslo-setup.pryslo");
+            dlg->SetTitle(L"Export Pryslo Setup Pack");
+            if (SUCCEEDED(dlg->Show(owner))) {
+                Microsoft::WRL::ComPtr<IShellItem> item;
+                if (SUCCEEDED(dlg->GetResult(&item))) {
+                    PWSTR p = nullptr;
+                    if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &p)) && p) {
+                        std::wstring out(p);
+                        CoTaskMemFree(p);
+                        return out;
+                    }
+                }
+            }
+            return {};
+        }
+        Microsoft::WRL::ComPtr<IFileOpenDialog> dlg;
+        if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return {};
+        static const COMDLG_FILTERSPEC filters[] = {
+            { L"Pryslo Setup Pack (*.pryslo)", L"*.pryslo" }
+        };
+        dlg->SetFileTypes(ARRAYSIZE(filters), filters);
+        dlg->SetTitle(L"Import Pryslo Setup Pack");
+        if (SUCCEEDED(dlg->Show(owner))) {
+            Microsoft::WRL::ComPtr<IShellItem> item;
+            if (SUCCEEDED(dlg->GetResult(&item))) {
+                PWSTR p = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &p)) && p) {
+                    std::wstring out(p);
+                    CoTaskMemFree(p);
                     return out;
                 }
             }

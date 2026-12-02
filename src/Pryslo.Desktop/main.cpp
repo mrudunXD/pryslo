@@ -16,13 +16,16 @@
 
 namespace {
 
-constexpr UINT_PTR kTimerOcclusion   = 1;
+constexpr UINT_PTR kTimerOcclusion        = 1;
+constexpr UINT_PTR kTimerDisplayDebounce  = 2;
 constexpr UINT     kTrayId           = 1001;
 constexpr UINT     kCmdOpenUi        = 2001;
 constexpr UINT     kCmdTogglePause   = 2002;
 constexpr UINT     kCmdNextTrack     = 2003;
 constexpr UINT     kCmdToggleSync    = 2004;
 constexpr UINT     kCmdExitEngine    = 2005;
+constexpr UINT     kCmdToggleIcons   = 2006;
+constexpr UINT     kCmdTogglePomo    = 2007;
 
 Pryslo::DesktopEngineManager* g_mgr = nullptr;
 UINT g_msgTaskbarCreated = 0;
@@ -33,6 +36,42 @@ bool g_trayAdded = false;
 HANDLE g_lockFallbackCancelEvent = nullptr;
 std::atomic<bool> g_lockFallbackActive{ false };
 std::thread g_lockFallbackThread;
+HANDLE g_hDesktopMutex = nullptr;
+std::atomic<bool> g_selfRestarting{ false };
+
+void WriteManualStopFlag()
+{
+    HANDLE hFile = Pryslo::OpenSafeNoReparse(
+        Pryslo::kDesktopManualStopFlag,
+        GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL);
+    if (hFile != INVALID_HANDLE_VALUE) {
+        static const char kMarker[] = "stopped\n";
+        DWORD written = 0;
+        WriteFile(hFile, kMarker, sizeof(kMarker) - 1, &written, nullptr);
+        CloseHandle(hFile);
+    }
+}
+
+void ClearManualStopFlag()
+{
+    DWORD attr = GetFileAttributesW(Pryslo::kDesktopManualStopFlag);
+    if (attr != INVALID_FILE_ATTRIBUTES && !Pryslo::IsReparsePointAttributes(attr)) {
+        DeleteFileW(Pryslo::kDesktopManualStopFlag);
+    }
+}
+
+LONG WINAPI DesktopUnhandledExceptionFilter(EXCEPTION_POINTERS* ep)
+{
+    DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
+    wchar_t buf[128]{};
+    wsprintfW(buf, L"Unhandled exception 0x%08X in Pryslo.Desktop -> self-restarting.", code);
+    Pryslo::LogToFile(Pryslo::kDesktopLogPath, L"Desktop", buf);
+    Pryslo::RequestDesktopSelfRestart();
+    return EXCEPTION_EXECUTE_HANDLER;
+}
 
 void CancelLockAppFallback()
 {
@@ -180,6 +219,10 @@ void ShowTrayMenu(HWND hwnd)
     AppendMenuW(menu, MF_STRING, kCmdTogglePause, paused ? L"Resume Desktop Wallpaper" : L"Pause Desktop Wallpaper");
     AppendMenuW(menu, MF_STRING, kCmdNextTrack, L"Next Playlist Video");
     AppendMenuW(menu, MF_STRING | (cfg.desktopExtra.syncWithLock ? MF_CHECKED : 0), kCmdToggleSync, L"Sync Desktop with Lock");
+    AppendMenuW(menu, MF_STRING | ((g_mgr && g_mgr->AreIconsHidden()) ? MF_CHECKED : 0), kCmdToggleIcons, L"Hide Desktop Icons");
+    if (cfg.desktopExtra.pomodoroEnabled) {
+        AppendMenuW(menu, MF_STRING, kCmdTogglePomo, L"Pause / Resume Focus Timer");
+    }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdExitEngine, L"Exit Desktop Engine");
 
@@ -206,10 +249,20 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case Pryslo::WM_PRYSLO_PAUSE_TOGGLE:
         if (g_mgr) g_mgr->ToggleManualPause();
         return 0;
+    case Pryslo::WM_PRYSLO_TOGGLE_ICONS:
+        if (g_mgr) g_mgr->ToggleDesktopIcons();
+        return 0;
+    case Pryslo::WM_PRYSLO_TOGGLE_POMODORO:
+        if (g_mgr) g_mgr->TogglePomodoro();
+        return 0;
     case Pryslo::WM_PRYSLO_NEXT_TRACK:
         if (g_mgr) g_mgr->NextPlaylistTrack();
         return 0;
+    case Pryslo::WM_PRYSLO_REBUILD:
+        if (g_mgr) g_mgr->OnDisplayChanged();
+        return 0;
     case Pryslo::WM_PRYSLO_QUIT:
+        WriteManualStopFlag();
         PostQuitMessage(0);
         return 0;
     case Pryslo::WM_PRYSLO_TRAY_ICON: {
@@ -239,13 +292,26 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (g_mgr) g_mgr->ReloadConfig();
             return 0;
         }
+        case kCmdToggleIcons:
+            if (g_mgr) g_mgr->ToggleDesktopIcons();
+            return 0;
+        case kCmdTogglePomo:
+            if (g_mgr) g_mgr->TogglePomodoro();
+            return 0;
         case kCmdExitEngine:
+            WriteManualStopFlag();
             PostQuitMessage(0);
             return 0;
         }
         break;
     case WM_DISPLAYCHANGE:
-        if (g_mgr) g_mgr->OnDisplayChanged();
+        // Debounce rapid multi-monitor hotplug/resolution storms until display topology settles
+        SetTimer(hwnd, kTimerDisplayDebounce, 350, nullptr);
+        return 0;
+    case WM_SETTINGCHANGE:
+        if (wParam == SPI_SETDESKWALLPAPER && g_mgr) {
+            g_mgr->OnWallpaperSettingChanged();
+        }
         return 0;
     case WM_WTSSESSION_CHANGE:
         if (wParam == WTS_SESSION_LOCK) {
@@ -276,6 +342,11 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         return TRUE;
     case WM_TIMER:
+        if (wParam == kTimerDisplayDebounce) {
+            KillTimer(hwnd, kTimerDisplayDebounce);
+            if (g_mgr) g_mgr->OnDisplayChanged();
+            return 0;
+        }
         if (wParam == kTimerOcclusion && g_mgr) {
             g_mgr->EvaluatePauseAndOcclusion();
             if (g_trayAdded) {
@@ -301,19 +372,54 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
+namespace Pryslo {
+
+void RequestDesktopSelfRestart()
+{
+    if (g_selfRestarting.exchange(true)) {
+        TerminateProcess(GetCurrentProcess(), 1);
+        return;
+    }
+    LogToFile(kDesktopLogPath, L"Desktop", L"RequestDesktopSelfRestart: releasing mutex and relaunching Pryslo.Desktop.exe --wait-restart");
+    if (g_hDesktopMutex) {
+        CloseHandle(g_hDesktopMutex);
+        g_hDesktopMutex = nullptr;
+    }
+    LaunchSiblingDetached(kDesktopExeName, L"--wait-restart");
+    TerminateProcess(GetCurrentProcess(), 1);
+}
+
+} // namespace Pryslo
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int)
 {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    SetUnhandledExceptionFilter(DesktopUnhandledExceptionFilter);
     Pryslo::EnsurePrysloDirectories();
 
-    HANDLE hMutex = CreateMutexW(nullptr, TRUE, Pryslo::kDesktopMutex);
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    bool waitRestart = (lpCmdLine && wcsstr(lpCmdLine, L"--wait-restart") != nullptr);
+    HANDLE hMutex = nullptr;
+    for (int attempt = 0; attempt < (waitRestart ? 35 : 1); ++attempt) {
+        hMutex = CreateMutexW(nullptr, TRUE, Pryslo::kDesktopMutex);
+        if (GetLastError() != ERROR_ALREADY_EXISTS) {
+            break;
+        }
+        if (hMutex) {
+            CloseHandle(hMutex);
+            hMutex = nullptr;
+        }
+        if (waitRestart) {
+            Sleep(100);
+        }
+    }
+    if (!hMutex) {
         // Tell existing instance to reload config cleanly
         HWND existing = FindWindowW(Pryslo::kDesktopMsgClass, nullptr);
         if (existing) PostMessageW(existing, Pryslo::WM_PRYSLO_RELOAD, 0, 0);
-        if (hMutex) CloseHandle(hMutex);
         return 0;
     }
+    g_hDesktopMutex = hMutex;
+    ClearManualStopFlag();
 
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     MFStartup(MF_VERSION);
@@ -330,6 +436,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
     HWND hMsg = CreateWindowExW(0, Pryslo::kDesktopMsgClass, L"Pryslo Desktop Control",
         WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
 
+    // Allow unelevated Studio/CLI processes to message an elevated Desktop engine cleanly
+    for (UINT m : { Pryslo::WM_PRYSLO_RELOAD, Pryslo::WM_PRYSLO_QUIT,
+                    Pryslo::WM_PRYSLO_PAUSE_TOGGLE, Pryslo::WM_PRYSLO_NEXT_TRACK,
+                    Pryslo::WM_PRYSLO_REBUILD })
+    {
+        ChangeWindowMessageFilterEx(hMsg, m, MSGFLT_ALLOW, nullptr);
+    }
+
     AddTrayIcon(hMsg, hInst);
     WTSRegisterSessionNotification(hMsg, NOTIFY_FOR_THIS_SESSION);
     g_lockFallbackCancelEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -337,6 +451,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
     g_powSaver   = RegisterPowerSettingNotification(hMsg, &GUID_POWER_SAVING_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE);
 
     Pryslo::DesktopEngineManager mgr;
+    mgr.SetControlWindow(hMsg);
     g_mgr = &mgr;
 
     // Attach immediately if Progman is ready; otherwise kTimerOcclusion / TaskbarCreated attaches within 250ms
@@ -357,6 +472,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
         g_lockFallbackCancelEvent = nullptr;
     }
     KillTimer(hMsg, kTimerOcclusion);
+    KillTimer(hMsg, kTimerDisplayDebounce);
     if (g_powDisplay) UnregisterPowerSettingNotification(g_powDisplay);
     if (g_powSaver) UnregisterPowerSettingNotification(g_powSaver);
     WTSUnRegisterSessionNotification(hMsg);
@@ -366,6 +482,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
 
     MFShutdown();
     CoUninitialize();
+    g_hDesktopMutex = nullptr;
     if (hMutex) CloseHandle(hMutex);
     return 0;
 }

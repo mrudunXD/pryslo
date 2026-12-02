@@ -31,6 +31,16 @@ struct SurfaceSettings {
     int playlistIntervalSec = 0;                // 0 = rotate on video end
 };
 
+struct LockExtraSettings {
+    std::wstring clockStyle = L"default";       // "default" | "minimal" | "editorial" | "dotmatrix" | "flip" | "hud"
+    std::wstring clockPosition = L"top";        // "top" | "center" | "bottom"
+    bool clock24h = false;
+    bool clockShowSeconds = false;
+    bool debloatLockScreen = true;
+    bool lockNowPlaying = true;
+    bool lockBatteryCapsule = true;
+};
+
 struct DesktopExtraSettings {
     bool syncWithLock = false;
     bool pauseOnFullscreen = true;
@@ -48,6 +58,17 @@ struct DesktopExtraSettings {
     bool widgetEnabled = false;
     bool widgetShowClock = true;
     bool widgetShowStats = true;
+    bool nowPlayingWidget = false;
+    bool pomodoroEnabled = false;
+    int pomodoroWorkMin = 25;
+    int pomodoroBreakMin = 5;
+    std::wstring ambientSound = L"none";        // "none" | "rain" | "brown" | "wind"
+    double ambientVolume = 0.25;                // 0.0 .. 1.0
+    std::wstring taskbarStyle = L"default";     // "default" | "clear" | "blur" | "acrylic" | "accent"
+    bool taskbarDynamicOpaque = true;
+    int cleanDeskIdleSec = 0;                   // 0 = off, 10, 30, 60
+    bool chameleonAccent = false;
+    bool autoProfileEnabled = false;
     std::map<std::wstring, std::wstring> monitorVideos;        // e.g. "\\\\.\\DISPLAY1" -> mp4 path
     std::map<std::wstring, std::wstring> virtualDesktopVideos; // e.g. "{GUID}" -> mp4 path
 };
@@ -61,6 +82,7 @@ struct PowerSettings {
 
 struct PrysloConfig {
     SurfaceSettings lock;
+    LockExtraSettings lockExtra;
     SurfaceSettings desktop;
     DesktopExtraSettings desktopExtra;
     PowerSettings power;
@@ -157,15 +179,32 @@ inline bool ReadJsonStringToken(const std::string& s, size_t& pos, std::string& 
             case 't':  outUtf8.push_back('\t'); break;
             case 'u':
                 if (pos + 4 <= s.size()) {
-                    unsigned int cp = 0;
-                    for (int k = 0; k < 4; ++k) {
-                        char h = s[pos + k];
-                        cp <<= 4;
-                        if (h >= '0' && h <= '9') cp |= (h - '0');
-                        else if (h >= 'a' && h <= 'f') cp |= (h - 'a' + 10);
-                        else if (h >= 'A' && h <= 'F') cp |= (h - 'A' + 10);
-                    }
+                    auto parseHex4 = [&](size_t off) -> unsigned int {
+                        unsigned int val = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            char h = s[off + k];
+                            val <<= 4;
+                            if (h >= '0' && h <= '9') val |= (h - '0');
+                            else if (h >= 'a' && h <= 'f') val |= (h - 'a' + 10);
+                            else if (h >= 'A' && h <= 'F') val |= (h - 'A' + 10);
+                        }
+                        return val;
+                    };
+                    unsigned int cp = parseHex4(pos);
                     pos += 4;
+                    if (cp >= 0xD800 && cp <= 0xDBFF && pos + 6 <= s.size() &&
+                        s[pos] == '\\' && s[pos + 1] == 'u')
+                    {
+                        unsigned int lo = parseHex4(pos + 2);
+                        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                            pos += 6;
+                            std::wstring pair;
+                            pair.push_back(static_cast<wchar_t>(cp));
+                            pair.push_back(static_cast<wchar_t>(lo));
+                            outUtf8 += WideToUtf8(pair);
+                            break;
+                        }
+                    }
                     wchar_t wc = static_cast<wchar_t>(cp);
                     outUtf8 += WideToUtf8(std::wstring(1, wc));
                 }
@@ -386,7 +425,18 @@ inline void WriteSurfaceJson(std::ostringstream& os, const SurfaceSettings& s, c
            << "    \"visualizerOpacity\": " << extra->visualizerOpacity << ",\n"
            << "    \"widgetEnabled\": " << (extra->widgetEnabled ? "true" : "false") << ",\n"
            << "    \"widgetShowClock\": " << (extra->widgetShowClock ? "true" : "false") << ",\n"
-           << "    \"widgetShowStats\": " << (extra->widgetShowStats ? "true" : "false") << ",\n";
+           << "    \"widgetShowStats\": " << (extra->widgetShowStats ? "true" : "false") << ",\n"
+           << "    \"nowPlayingWidget\": " << (extra->nowPlayingWidget ? "true" : "false") << ",\n"
+           << "    \"pomodoroEnabled\": " << (extra->pomodoroEnabled ? "true" : "false") << ",\n"
+           << "    \"pomodoroWorkMin\": " << extra->pomodoroWorkMin << ",\n"
+           << "    \"pomodoroBreakMin\": " << extra->pomodoroBreakMin << ",\n"
+           << "    \"ambientSound\": \"" << EscapeJson(extra->ambientSound) << "\",\n"
+           << "    \"ambientVolume\": " << extra->ambientVolume << ",\n"
+           << "    \"taskbarStyle\": \"" << EscapeJson(extra->taskbarStyle) << "\",\n"
+           << "    \"taskbarDynamicOpaque\": " << (extra->taskbarDynamicOpaque ? "true" : "false") << ",\n"
+           << "    \"cleanDeskIdleSec\": " << extra->cleanDeskIdleSec << ",\n"
+           << "    \"chameleonAccent\": " << (extra->chameleonAccent ? "true" : "false") << ",\n"
+           << "    \"autoProfileEnabled\": " << (extra->autoProfileEnabled ? "true" : "false") << ",\n";
         writeMap("monitors", extra->monitorVideos, true);
         writeMap("virtualDesktops", extra->virtualDesktopVideos, false);
     } else {
@@ -418,6 +468,15 @@ inline PrysloConfig LoadConfig(const wchar_t* path = kConfigPath)
 
     std::string lockSec = detail::ExtractSection(json, "lock");
     detail::ParseSurface(lockSec, cfg.lock);
+    if (!lockSec.empty()) {
+        cfg.lockExtra.clockStyle         = detail::GetJsonString(lockSec, "clockStyle", cfg.lockExtra.clockStyle);
+        cfg.lockExtra.clockPosition      = detail::GetJsonString(lockSec, "clockPosition", cfg.lockExtra.clockPosition);
+        cfg.lockExtra.clock24h           = detail::GetJsonBool(lockSec, "clock24h", cfg.lockExtra.clock24h);
+        cfg.lockExtra.clockShowSeconds   = detail::GetJsonBool(lockSec, "clockShowSeconds", cfg.lockExtra.clockShowSeconds);
+        cfg.lockExtra.debloatLockScreen  = detail::GetJsonBool(lockSec, "debloatLockScreen", cfg.lockExtra.debloatLockScreen);
+        cfg.lockExtra.lockNowPlaying     = detail::GetJsonBool(lockSec, "lockNowPlaying", cfg.lockExtra.lockNowPlaying);
+        cfg.lockExtra.lockBatteryCapsule = detail::GetJsonBool(lockSec, "lockBatteryCapsule", cfg.lockExtra.lockBatteryCapsule);
+    }
 
     std::string deskSec = detail::ExtractSection(json, "desktop");
     detail::ParseSurface(deskSec, cfg.desktop);
@@ -438,6 +497,17 @@ inline PrysloConfig LoadConfig(const wchar_t* path = kConfigPath)
         cfg.desktopExtra.widgetEnabled        = detail::GetJsonBool(deskSec, "widgetEnabled", cfg.desktopExtra.widgetEnabled);
         cfg.desktopExtra.widgetShowClock      = detail::GetJsonBool(deskSec, "widgetShowClock", cfg.desktopExtra.widgetShowClock);
         cfg.desktopExtra.widgetShowStats      = detail::GetJsonBool(deskSec, "widgetShowStats", cfg.desktopExtra.widgetShowStats);
+        cfg.desktopExtra.nowPlayingWidget     = detail::GetJsonBool(deskSec, "nowPlayingWidget", cfg.desktopExtra.nowPlayingWidget);
+        cfg.desktopExtra.pomodoroEnabled      = detail::GetJsonBool(deskSec, "pomodoroEnabled", cfg.desktopExtra.pomodoroEnabled);
+        cfg.desktopExtra.pomodoroWorkMin      = detail::GetJsonInt(deskSec, "pomodoroWorkMin", cfg.desktopExtra.pomodoroWorkMin);
+        cfg.desktopExtra.pomodoroBreakMin     = detail::GetJsonInt(deskSec, "pomodoroBreakMin", cfg.desktopExtra.pomodoroBreakMin);
+        cfg.desktopExtra.ambientSound         = detail::GetJsonString(deskSec, "ambientSound", cfg.desktopExtra.ambientSound);
+        cfg.desktopExtra.ambientVolume        = detail::GetJsonDouble(deskSec, "ambientVolume", cfg.desktopExtra.ambientVolume);
+        cfg.desktopExtra.taskbarStyle         = detail::GetJsonString(deskSec, "taskbarStyle", cfg.desktopExtra.taskbarStyle);
+        cfg.desktopExtra.taskbarDynamicOpaque = detail::GetJsonBool(deskSec, "taskbarDynamicOpaque", cfg.desktopExtra.taskbarDynamicOpaque);
+        cfg.desktopExtra.cleanDeskIdleSec     = detail::GetJsonInt(deskSec, "cleanDeskIdleSec", cfg.desktopExtra.cleanDeskIdleSec);
+        cfg.desktopExtra.chameleonAccent      = detail::GetJsonBool(deskSec, "chameleonAccent", cfg.desktopExtra.chameleonAccent);
+        cfg.desktopExtra.autoProfileEnabled   = detail::GetJsonBool(deskSec, "autoProfileEnabled", cfg.desktopExtra.autoProfileEnabled);
         detail::ParseStringMapSection(deskSec, "monitors", cfg.desktopExtra.monitorVideos);
         detail::ParseStringMapSection(deskSec, "virtualDesktops", cfg.desktopExtra.virtualDesktopVideos);
     }
@@ -460,7 +530,15 @@ inline bool SaveConfig(const PrysloConfig& cfg, const wchar_t* path = kConfigPat
     os << "{\n"
        << "  \"lock\": {\n";
     detail::WriteSurfaceJson(os, cfg.lock, nullptr);
-    os << "  },\n"
+    os << "  ,\n"
+       << "    \"clockStyle\": \"" << detail::EscapeJson(cfg.lockExtra.clockStyle) << "\",\n"
+       << "    \"clockPosition\": \"" << detail::EscapeJson(cfg.lockExtra.clockPosition) << "\",\n"
+       << "    \"clock24h\": " << (cfg.lockExtra.clock24h ? "true" : "false") << ",\n"
+       << "    \"clockShowSeconds\": " << (cfg.lockExtra.clockShowSeconds ? "true" : "false") << ",\n"
+       << "    \"debloatLockScreen\": " << (cfg.lockExtra.debloatLockScreen ? "true" : "false") << ",\n"
+       << "    \"lockNowPlaying\": " << (cfg.lockExtra.lockNowPlaying ? "true" : "false") << ",\n"
+       << "    \"lockBatteryCapsule\": " << (cfg.lockExtra.lockBatteryCapsule ? "true" : "false") << "\n"
+       << "  },\n"
        << "  \"desktop\": {\n";
     detail::WriteSurfaceJson(os, cfg.desktop, &cfg.desktopExtra);
     os << "  },\n"
@@ -474,8 +552,11 @@ inline bool SaveConfig(const PrysloConfig& cfg, const wchar_t* path = kConfigPat
 
     std::string data = os.str();
     std::wstring tmpPath = std::wstring(path) + L".tmp." + std::to_wstring(GetCurrentProcessId());
-    HANDLE hFile = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0,
-        nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (IsReparsePointAttributes(GetFileAttributesW(tmpPath.c_str()))) {
+        DeleteFileW(tmpPath.c_str());
+    }
+    HANDLE hFile = OpenSafeNoReparse(tmpPath.c_str(), GENERIC_WRITE | READ_CONTROL | WRITE_DAC, 0,
+        CREATE_ALWAYS);
     if (hFile == INVALID_HANDLE_VALUE) {
         return false;
     }
@@ -491,6 +572,9 @@ inline bool SaveConfig(const PrysloConfig& cfg, const wchar_t* path = kConfigPat
 
     GrantAppContainerAccess(tmpPath.c_str(), false, GENERIC_READ);
     GrantUsersAccess(tmpPath.c_str(), false, GENERIC_READ | GENERIC_WRITE | DELETE);
+    if (IsReparsePointAttributes(GetFileAttributesW(path))) {
+        DeleteFileW(path);
+    }
     bool moved = false;
     for (int i = 0; i < 6; ++i) {
         if (MoveFileExW(tmpPath.c_str(), path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {

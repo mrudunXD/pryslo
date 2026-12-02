@@ -34,9 +34,27 @@ static void DesktopLog(const wchar_t* msg)
     LogToFile(kDesktopLogPath, L"Desktop", msg);
 }
 
+static float QueryMonitorDpiScale(HMONITOR hMon)
+{
+    using PFN_GetDpiForMonitor = HRESULT(WINAPI*)(HMONITOR, int /* MONITOR_DPI_TYPE */, UINT*, UINT*);
+    static PFN_GetDpiForMonitor s_fn = []() -> PFN_GetDpiForMonitor {
+        HMODULE hMod = GetModuleHandleW(L"shcore.dll");
+        if (!hMod) hMod = LoadLibraryW(L"shcore.dll");
+        return hMod ? reinterpret_cast<PFN_GetDpiForMonitor>(GetProcAddress(hMod, "GetDpiForMonitor")) : nullptr;
+    }();
+    UINT dx = 96, dy = 96;
+    if (s_fn && hMon && SUCCEEDED(s_fn(hMon, 0 /* MDT_EFFECTIVE_DPI */, &dx, &dy)) && dx > 0) {
+        return std::clamp(static_cast<float>(dx) / 96.0f, 1.0f, 4.0f);
+    }
+    return 1.0f;
+}
+
 class MediaEngineNotify final : public IMFMediaEngineNotify {
 public:
-    MediaEngineNotify() : m_ref(1) {}
+    MediaEngineNotify(HWND controlHwnd, bool notifyEnd)
+        : m_ref(1), m_controlHwnd(controlHwnd), m_notifyEnd(notifyEnd) {}
+
+    void SetNotifyEnd(bool notify) { m_notifyEnd.store(notify); }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
     {
@@ -64,20 +82,240 @@ public:
             wchar_t buf[128]{};
             swprintf_s(buf, L"IMFMediaEngine error event: err=%llu", static_cast<unsigned long long>(param1));
             DesktopLog(buf);
+        } else if (event == MF_MEDIA_ENGINE_EVENT_ENDED && m_notifyEnd.load() && m_controlHwnd) {
+            PostMessageW(m_controlHwnd, WM_PRYSLO_NEXT_TRACK, 0, 0);
         }
         return S_OK;
     }
 
 private:
     LONG m_ref;
+    HWND m_controlHwnd = nullptr;
+    std::atomic<bool> m_notifyEnd{ false };
 };
+
+// ============================================================================
+// Screen-Matched Video Cache Helpers (mtime+size keyed, aspect-preserving)
+// ============================================================================
+
+struct ScreenCacheProbe {
+    bool needsTranscode = false;
+    UINT32 dstW = 0;
+    UINT32 dstH = 0;
+    UINT32 fpsNum = 30;
+    UINT32 fpsDen = 1;
+    std::wstring cachePath;
+};
+
+static ScreenCacheProbe ProbeScreenMatchedCache(const std::wstring& srcPath, long monW, long monH)
+{
+    ScreenCacheProbe out;
+    if (srcPath.empty() || monW <= 0 || monH <= 0) return out;
+
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(srcPath.c_str(), GetFileExInfoStandard, &fad)) {
+        return out;
+    }
+
+    UINT32 vidW = 0, vidH = 0;
+    {
+        ComPtr<IMFSourceReader> probe;
+        if (FAILED(MFCreateSourceReaderFromURL(srcPath.c_str(), nullptr, &probe))) return out;
+        ComPtr<IMFMediaType> nat;
+        if (FAILED(probe->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &nat))) return out;
+        MFGetAttributeSize(nat.Get(), MF_MT_FRAME_SIZE, &vidW, &vidH);
+        MFGetAttributeRatio(nat.Get(), MF_MT_FRAME_RATE, &out.fpsNum, &out.fpsDen);
+        if (out.fpsNum == 0 || out.fpsDen == 0) { out.fpsNum = 30; out.fpsDen = 1; }
+    }
+
+    if (vidW == 0 || vidH == 0) return out;
+    if (vidW <= static_cast<UINT32>(monW) + 64 && vidH <= static_cast<UINT32>(monH) + 64) {
+        return out;
+    }
+
+    // Downscale proportionally while preserving the source video's exact aspect ratio
+    double scale = std::min(static_cast<double>(monW) / static_cast<double>(vidW),
+                            static_cast<double>(monH) / static_cast<double>(vidH));
+    scale = std::clamp(scale, 0.1, 1.0);
+    UINT32 dstW = std::max(2U, static_cast<UINT32>(std::lround(vidW * scale)) & ~1U);
+    UINT32 dstH = std::max(2U, static_cast<UINT32>(std::lround(vidH * scale)) & ~1U);
+
+    wchar_t localApp[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", localApp, MAX_PATH) == 0) return out;
+    std::wstring cacheDir = std::wstring(localApp) + L"\\Pryslo\\cache";
+    CreateDirectoryW((std::wstring(localApp) + L"\\Pryslo").c_str(), nullptr);
+    CreateDirectoryW(cacheDir.c_str(), nullptr);
+
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&h](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
+    for (wchar_t c : srcPath) mix(static_cast<uint64_t>(towlower(c)));
+    mix(fad.nFileSizeLow);
+    mix(fad.nFileSizeHigh);
+    mix(fad.ftLastWriteTime.dwLowDateTime);
+    mix(fad.ftLastWriteTime.dwHighDateTime);
+
+    wchar_t dstPath[MAX_PATH]{};
+    swprintf_s(dstPath, L"%s\\%016llX_%ux%u.mp4", cacheDir.c_str(), static_cast<unsigned long long>(h), dstW, dstH);
+
+    out.needsTranscode = true;
+    out.dstW = dstW;
+    out.dstH = dstH;
+    out.cachePath = dstPath;
+    return out;
+}
+
+static bool TranscodeScreenMatchedFile(
+    const std::wstring& srcPath,
+    const ScreenCacheProbe& spec,
+    const std::atomic<bool>& cancelFlag)
+{
+    if (!spec.needsTranscode || spec.cachePath.empty() || spec.dstW < 2 || spec.dstH < 2) return false;
+    if (GetFileAttributesW(spec.cachePath.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+
+    std::wstring tmpPath = spec.cachePath + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L".mp4";
+    DeleteFileW(tmpPath.c_str());
+
+    ComPtr<IMFAttributes> rAttr;
+    MFCreateAttributes(&rAttr, 1);
+    rAttr->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+    ComPtr<IMFSourceReader> reader;
+    if (FAILED(MFCreateSourceReaderFromURL(srcPath.c_str(), rAttr.Get(), &reader))) return false;
+
+    reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+
+    ComPtr<IMFMediaType> rType;
+    MFCreateMediaType(&rType);
+    rType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    rType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+    MFSetAttributeSize(rType.Get(), MF_MT_FRAME_SIZE, spec.dstW, spec.dstH);
+    rType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    if (FAILED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, rType.Get()))) {
+        return false;
+    }
+
+    ComPtr<IMFSinkWriter> writer;
+    if (FAILED(MFCreateSinkWriterFromURL(tmpPath.c_str(), nullptr, nullptr, &writer))) return false;
+
+    ComPtr<IMFMediaType> outType;
+    MFCreateMediaType(&outType);
+    outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    outType->SetUINT32(MF_MT_AVG_BITRATE, 6000000);
+    outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    MFSetAttributeSize(outType.Get(), MF_MT_FRAME_SIZE, spec.dstW, spec.dstH);
+    MFSetAttributeRatio(outType.Get(), MF_MT_FRAME_RATE, spec.fpsNum, spec.fpsDen);
+    MFSetAttributeRatio(outType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+
+    DWORD streamIdx = 0;
+    if (FAILED(writer->AddStream(outType.Get(), &streamIdx))) { DeleteFileW(tmpPath.c_str()); return false; }
+
+    ComPtr<IMFMediaType> inType;
+    MFCreateMediaType(&inType);
+    inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+    inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    MFSetAttributeSize(inType.Get(), MF_MT_FRAME_SIZE, spec.dstW, spec.dstH);
+    MFSetAttributeRatio(inType.Get(), MF_MT_FRAME_RATE, spec.fpsNum, spec.fpsDen);
+    MFSetAttributeRatio(inType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+
+    if (FAILED(writer->SetInputMediaType(streamIdx, inType.Get(), nullptr)) ||
+        FAILED(writer->BeginWriting()))
+    {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+
+    bool wrote = false;
+    while (!cancelFlag.load()) {
+        DWORD flags = 0;
+        LONGLONG ts = 0;
+        ComPtr<IMFSample> sample;
+        if (FAILED(reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags, &ts, &sample))) break;
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
+        if (sample && SUCCEEDED(writer->WriteSample(streamIdx, sample.Get()))) wrote = true;
+    }
+
+    if (cancelFlag.load() || !wrote || FAILED(writer->Finalize()) ||
+        !MoveFileExW(tmpPath.c_str(), spec.cachePath.c_str(), MOVEFILE_REPLACE_EXISTING))
+    {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    return true;
+}
+
+static HRESULT SetMediaEngineSourceBuffered(IMFMediaEngine* engine, const std::wstring& videoPath)
+{
+    if (!engine || videoPath.empty()) return E_INVALIDARG;
+
+    wchar_t uriBuf[1024]{};
+    DWORD uriLen = ARRAYSIZE(uriBuf);
+    BSTR bstrSrc = nullptr;
+    if (SUCCEEDED(UrlCreateFromPathW(videoPath.c_str(), uriBuf, &uriLen, 0))) {
+        bstrSrc = SysAllocString(uriBuf);
+    } else {
+        bstrSrc = SysAllocString(videoPath.c_str());
+    }
+
+    // Buffer videos <= 32 MB into RAM so looping avoids disk I/O without double-copying huge 4K clips
+    HRESULT hr = E_FAIL;
+    HANDLE hFile = CreateFileW(videoPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER fsz{};
+        if (GetFileSizeEx(hFile, &fsz) && fsz.QuadPart > 0 && fsz.QuadPart <= 32LL * 1024LL * 1024LL) {
+            std::vector<BYTE> buf(static_cast<size_t>(fsz.QuadPart));
+            DWORD got = 0;
+            if (ReadFile(hFile, buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr) && got == buf.size()) {
+                ComPtr<IStream> memStream;
+                memStream.Attach(SHCreateMemStream(buf.data(), got));
+                buf.clear();
+                buf.shrink_to_fit();
+                if (memStream) {
+                    ComPtr<IMFByteStream> mfStream;
+                    ComPtr<IMFMediaEngineEx> engineEx;
+                    if (SUCCEEDED(MFCreateMFByteStreamOnStream(memStream.Get(), &mfStream)) &&
+                        SUCCEEDED(engine->QueryInterface(IID_PPV_ARGS(&engineEx))))
+                    {
+                        ComPtr<IMFAttributes> bsAttrs;
+                        if (SUCCEEDED(mfStream.As(&bsAttrs))) {
+                            bsAttrs->SetString(MF_BYTESTREAM_ORIGIN_NAME, videoPath.c_str());
+                        }
+                        hr = engineEx->SetSourceFromByteStream(mfStream.Get(), bstrSrc);
+                    }
+                }
+            }
+        }
+        CloseHandle(hFile);
+    }
+
+    if (FAILED(hr)) {
+        hr = engine->SetSource(bstrSrc);
+    }
+    SysFreeString(bstrSrc);
+    return hr;
+}
 
 // ============================================================================
 // MonitorVideoHost
 // ============================================================================
 
-MonitorVideoHost::MonitorVideoHost(HMONITOR hMon, RECT monRect, std::wstring deviceName, bool isPrimary)
-    : m_hMon(hMon), m_monRect(monRect), m_deviceName(std::move(deviceName)), m_isPrimary(isPrimary)
+MonitorVideoHost::MonitorVideoHost(
+    HMONITOR hMon,
+    RECT monRect,
+    std::wstring deviceName,
+    bool isPrimary,
+    RECT overlayAnchorRect,
+    float dpiScale,
+    HWND controlHwnd)
+    : m_hMon(hMon)
+    , m_monRect(monRect)
+    , m_overlayAnchorRect(overlayAnchorRect)
+    , m_dpiScale(dpiScale)
+    , m_controlHwnd(controlHwnd)
+    , m_deviceName(std::move(deviceName))
+    , m_isPrimary(isPrimary)
 {
     m_wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 }
@@ -94,48 +332,68 @@ MonitorVideoHost::~MonitorVideoHost()
 bool MonitorVideoHost::Initialize(
     const DesktopHost& host,
     const PrysloConfig& cfg,
-    const std::wstring& videoPath)
+    const std::wstring& videoPath,
+    bool loopVideo)
 {
-    m_videoPath = videoPath;
-    m_stretch = cfg.desktop.stretch;
-    m_dimOpacity = std::clamp(cfg.desktop.dimOpacity, 0.0, 0.85);
-    m_playbackSpeed = std::clamp(cfg.desktop.playbackSpeed, 0.25, 4.0);
-    m_muted = cfg.desktop.muted || (cfg.desktopExtra.audioPrimaryOnly && !m_isPrimary);
-    m_volume = std::clamp(cfg.desktop.volume, 0.0, 1.0);
-    m_hardwareDecode = cfg.desktop.hardwareDecode;
     const auto& activeSurf = cfg.desktopExtra.syncWithLock ? cfg.lock : cfg.desktop;
+
+    m_videoPath = videoPath;
+    m_stretch = activeSurf.stretch;
+    m_loopVideo = loopVideo;
+    double dimOp = std::clamp(activeSurf.dimOpacity, 0.0, 0.85);
+    m_dimOpacity.store(dimOp);
+    m_playbackSpeed = std::clamp(activeSurf.playbackSpeed, 0.25, 4.0);
+    m_muted = activeSurf.muted || (cfg.desktopExtra.audioPrimaryOnly && !m_isPrimary);
+    m_volume = std::clamp(activeSurf.volume, 0.0, 1.0);
+    m_hardwareDecode = activeSurf.hardwareDecode;
     m_trimStartSec.store(std::max(0.0, activeSurf.trimStartSec));
     m_trimEndSec.store(std::max(0.0, activeSurf.trimEndSec));
-    m_loopFadeSec.store(std::clamp(cfg.desktop.loopFadeSec, 0.0, 2.0));
+    m_loopFadeSec.store(std::clamp(activeSurf.loopFadeSec, 0.0, 2.0));
     m_parallaxStrength.store(std::clamp(cfg.desktopExtra.parallaxStrength, 0.0, 1.0));
     m_oledPixelShift.store(cfg.desktopExtra.oledPixelShift);
 
     SYSTEM_POWER_STATUS sps{};
     GetSystemPowerStatus(&sps);
     bool onBattery = (sps.ACLineStatus == 0);
-    m_targetFps = cfg.desktop.fpsCap;
-    if (onBattery && cfg.power.batteryFpsCap > 0 &&
-        (m_targetFps == 0 || cfg.power.batteryFpsCap < m_targetFps))
-    {
-        m_targetFps = cfg.power.batteryFpsCap;
+    int fps = activeSurf.fpsCap;
+    if (onBattery && cfg.power.batteryFpsCap > 0 && (fps == 0 || cfg.power.batteryFpsCap < fps)) {
+        fps = cfg.power.batteryFpsCap;
     }
+    m_targetFps.store(fps);
 
     if (!CreateHostWindow(host)) return false;
     if (!InitD3DAndDComp(m_hardwareDecode, cfg.desktopExtra.preferIntegratedGpu)) return false;
-    if (!CreateSwapChainAndDimLayer(m_dimOpacity)) return false;
-    if (!InitMediaEngine(m_videoPath, cfg.desktop)) return false;
+    if (!CreateSwapChainAndDimLayer(dimOp)) return false;
 
-    if (m_isPrimary && (cfg.desktopExtra.widgetEnabled || cfg.desktopExtra.visualizerEnabled)) {
-        int monW = std::max(1L, m_monRect.right - m_monRect.left);
-        int monH = std::max(1L, m_monRect.bottom - m_monRect.top);
+    {
+        std::lock_guard<std::mutex> lk(m_mediaMtx);
+        if (!ApplySource(m_videoPath, activeSurf, m_loopVideo)) return false;
+    }
+
+    m_chameleonEnabled.store(cfg.desktopExtra.chameleonAccent);
+    const bool wantOverlay = cfg.desktopExtra.widgetEnabled || cfg.desktopExtra.visualizerEnabled ||
+                             cfg.desktopExtra.nowPlayingWidget || cfg.desktopExtra.pomodoroEnabled;
+    if (m_isPrimary && wantOverlay) {
+        int anchorX = m_overlayAnchorRect.left - m_monRect.left;
+        int anchorY = m_overlayAnchorRect.top - m_monRect.top;
+        int anchorW = std::max(1L, m_overlayAnchorRect.right - m_overlayAnchorRect.left);
+        int anchorH = std::max(1L, m_overlayAnchorRect.bottom - m_overlayAnchorRect.top);
         m_overlay = std::make_unique<DesktopOverlayRenderer>();
-        if (m_overlay->Initialize(m_d3dDevice.Get(), m_dcompDevice.Get(), m_rootVisual.Get(), monW, monH)) {
+        if (m_overlay->Initialize(m_d3dDevice.Get(), m_dcompDevice.Get(), m_rootVisual.Get(),
+            anchorX, anchorY, anchorW, anchorH, m_dpiScale))
+        {
             m_overlay->Configure(
                 cfg.desktopExtra.widgetEnabled,
                 cfg.desktopExtra.widgetShowClock,
                 cfg.desktopExtra.widgetShowStats,
                 cfg.desktopExtra.visualizerEnabled,
-                cfg.desktopExtra.visualizerOpacity);
+                cfg.desktopExtra.visualizerOpacity,
+                cfg.desktopExtra.nowPlayingWidget,
+                cfg.desktopExtra.pomodoroEnabled,
+                cfg.desktopExtra.pomodoroWorkMin,
+                cfg.desktopExtra.pomodoroBreakMin,
+                cfg.desktopExtra.ambientSound,
+                cfg.desktopExtra.chameleonAccent);
         } else {
             m_overlay.reset();
         }
@@ -162,7 +420,6 @@ bool MonitorVideoHost::CreateHostWindow(const DesktopHost& host)
     int w = m_monRect.right - m_monRect.left;
     int h = m_monRect.bottom - m_monRect.top;
 
-    // Convert virtual screen coordinates into Progman/WorkerW client space
     POINT topLeft{ m_monRect.left, m_monRect.top };
     if (host.parentWnd) {
         ScreenToClient(host.parentWnd, &topLeft);
@@ -189,14 +446,24 @@ bool MonitorVideoHost::CreateHostWindow(const DesktopHost& host)
         return false;
     }
 
-    // Place cleanly right behind SHELLDLL_DefView (Win11 24H2 RaisedDesktop) or at top of WorkerW
+    ReassertZOrder(host);
+    return true;
+}
+
+void MonitorVideoHost::ReassertZOrder(const DesktopHost& host)
+{
+    if (!m_hWnd || !IsWindow(m_hWnd)) return;
+    int w = m_monRect.right - m_monRect.left;
+    int h = m_monRect.bottom - m_monRect.top;
+    POINT topLeft{ m_monRect.left, m_monRect.top };
+    if (host.parentWnd) {
+        ScreenToClient(host.parentWnd, &topLeft);
+    }
     SetWindowPos(
         m_hWnd,
         host.insertAfter ? host.insertAfter : HWND_TOP,
         topLeft.x, topLeft.y, w, h,
         SWP_NOACTIVATE | SWP_SHOWWINDOW);
-
-    return true;
 }
 
 bool MonitorVideoHost::InitD3DAndDComp(bool hardwareDecode, bool preferIntegratedGpu)
@@ -238,7 +505,6 @@ bool MonitorVideoHost::InitD3DAndDComp(bool hardwareDecode, bool preferIntegrate
     }
 
     if (FAILED(hr) && hardwareDecode) {
-        // Fallback without VIDEO_SUPPORT flag if driver omits it
         hr = D3D11CreateDevice(
             nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
@@ -260,7 +526,7 @@ bool MonitorVideoHost::InitD3DAndDComp(bool hardwareDecode, bool preferIntegrate
 
     ComPtr<IDXGIDevice1> dxgiDev1;
     if (SUCCEEDED(m_d3dDevice.As(&dxgiDev1))) {
-        dxgiDev1->SetMaximumFrameLatency(1);
+        dxgiDev1->SetMaximumFrameLatency(2);
     }
 
     ComPtr<IDXGIDevice> dxgiDev;
@@ -312,6 +578,8 @@ bool MonitorVideoHost::CreateSwapChainAndDimLayer(double dimOpacity)
     m_rootVisual->AddVisual(m_dimVisual.Get(), TRUE, m_videoVisual.Get());
 
     m_dcompDevice->CreateSurface(1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &m_dimSurface);
+    m_parallaxTransformAttached = false;
+    m_dcompDevice->CreateMatrixTransform(&m_parallaxXform);
     UpdateDimLayer(dimOpacity);
 
     m_dcompTarget->SetRoot(m_rootVisual.Get());
@@ -326,14 +594,14 @@ bool MonitorVideoHost::UpdateDimLayer(double dimOpacity)
     int w = std::max(1L, m_monRect.right - m_monRect.left);
     int h = std::max(1L, m_monRect.bottom - m_monRect.top);
     BYTE alpha = static_cast<BYTE>(std::clamp(dimOpacity, 0.0, 1.0) * 255.0);
-    m_effectiveDimOpacity = dimOpacity;
+    m_effectiveDimOpacity.store(dimOpacity);
 
     ComPtr<ID3D11Texture2D> surfTex;
     POINT offset{};
     if (SUCCEEDED(m_dimSurface->BeginDraw(nullptr, IID_PPV_ARGS(&surfTex), &offset))) {
         D3D11_BOX box{ static_cast<UINT>(offset.x), static_cast<UINT>(offset.y), 0,
                         static_cast<UINT>(offset.x + 1), static_cast<UINT>(offset.y + 1), 1 };
-        UINT32 bgra = (static_cast<UINT32>(alpha) << 24); // Premultiplied black (0,0,0,alpha)
+        UINT32 bgra = (static_cast<UINT32>(alpha) << 24);
         m_d3dContext->UpdateSubresource(surfTex.Get(), 0, &box, &bgra, 4, 0);
         m_dimSurface->EndDraw();
     }
@@ -349,171 +617,48 @@ bool MonitorVideoHost::UpdateDimLayer(double dimOpacity)
     return true;
 }
 
-// If a 4K/8K video exceeds the monitor's resolution, create a one-time screen-matched cache
-// (exact monitor resolution, high-bitrate H.264) to cut decoder/surface RAM by ~4x with zero visual loss.
-static std::wstring EnsureScreenMatchedVideo(const std::wstring& srcPath, long monW, long monH)
+void MonitorVideoHost::StopTranscodeThread()
 {
-    if (srcPath.empty() || monW <= 0 || monH <= 0) return srcPath;
-
-    // Probe native video dimensions quickly
-    UINT32 vidW = 0, vidH = 0;
-    UINT32 fpsNum = 30, fpsDen = 1;
-    {
-        ComPtr<IMFSourceReader> probe;
-        if (FAILED(MFCreateSourceReaderFromURL(srcPath.c_str(), nullptr, &probe))) return srcPath;
-        ComPtr<IMFMediaType> nat;
-        if (FAILED(probe->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &nat))) return srcPath;
-        MFGetAttributeSize(nat.Get(), MF_MT_FRAME_SIZE, &vidW, &vidH);
-        MFGetAttributeRatio(nat.Get(), MF_MT_FRAME_RATE, &fpsNum, &fpsDen);
-        if (fpsNum == 0 || fpsDen == 0) { fpsNum = 30; fpsDen = 1; }
+    m_transcodeCancel.store(true);
+    if (m_transcodeThread.joinable()) {
+        m_transcodeThread.join();
     }
-
-    if (vidW <= static_cast<UINT32>(monW) + 64 && vidH <= static_cast<UINT32>(monH) + 64) {
-        return srcPath;
-    }
-
-    UINT32 dstW = static_cast<UINT32>((monW + 1) & ~1);
-    UINT32 dstH = static_cast<UINT32>((monH + 1) & ~1);
-
-    wchar_t localApp[MAX_PATH]{};
-    if (GetEnvironmentVariableW(L"LOCALAPPDATA", localApp, MAX_PATH) == 0) return srcPath;
-    std::wstring cacheDir = std::wstring(localApp) + L"\\Pryslo\\cache";
-    CreateDirectoryW((std::wstring(localApp) + L"\\Pryslo").c_str(), nullptr);
-    CreateDirectoryW(cacheDir.c_str(), nullptr);
-
-    uint64_t h = 14695981039346656037ULL;
-    for (wchar_t c : srcPath) { h ^= static_cast<uint64_t>(towlower(c)); h *= 1099511628211ULL; }
-    wchar_t dstPath[MAX_PATH]{};
-    swprintf_s(dstPath, L"%s\\%016llX_%ux%u.mp4", cacheDir.c_str(), static_cast<unsigned long long>(h), dstW, dstH);
-
-    if (GetFileAttributesW(dstPath) != INVALID_FILE_ATTRIBUTES) {
-        return dstPath;
-    }
-
-    std::wstring tmpPath = std::wstring(dstPath) + L".tmp.mp4";
-    DeleteFileW(tmpPath.c_str());
-
-    ComPtr<IMFAttributes> rAttr;
-    MFCreateAttributes(&rAttr, 1);
-    rAttr->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
-    ComPtr<IMFSourceReader> reader;
-    if (FAILED(MFCreateSourceReaderFromURL(srcPath.c_str(), rAttr.Get(), &reader))) return srcPath;
-
-    reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
-    reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
-
-    ComPtr<IMFMediaType> rType;
-    MFCreateMediaType(&rType);
-    rType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    rType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-    MFSetAttributeSize(rType.Get(), MF_MT_FRAME_SIZE, dstW, dstH);
-    rType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    if (FAILED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, rType.Get()))) {
-        return srcPath;
-    }
-
-    ComPtr<IMFSinkWriter> writer;
-    if (FAILED(MFCreateSinkWriterFromURL(tmpPath.c_str(), nullptr, nullptr, &writer))) return srcPath;
-
-    ComPtr<IMFMediaType> outType;
-    MFCreateMediaType(&outType);
-    outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-    outType->SetUINT32(MF_MT_AVG_BITRATE, 6000000);
-    outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    MFSetAttributeSize(outType.Get(), MF_MT_FRAME_SIZE, dstW, dstH);
-    MFSetAttributeRatio(outType.Get(), MF_MT_FRAME_RATE, fpsNum, fpsDen);
-    MFSetAttributeRatio(outType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-
-    DWORD streamIdx = 0;
-    if (FAILED(writer->AddStream(outType.Get(), &streamIdx))) { DeleteFileW(tmpPath.c_str()); return srcPath; }
-
-    ComPtr<IMFMediaType> inType;
-    MFCreateMediaType(&inType);
-    inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-    inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    MFSetAttributeSize(inType.Get(), MF_MT_FRAME_SIZE, dstW, dstH);
-    MFSetAttributeRatio(inType.Get(), MF_MT_FRAME_RATE, fpsNum, fpsDen);
-    MFSetAttributeRatio(inType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-
-    if (FAILED(writer->SetInputMediaType(streamIdx, inType.Get(), nullptr)) ||
-        FAILED(writer->BeginWriting()))
-    {
-        DeleteFileW(tmpPath.c_str());
-        return srcPath;
-    }
-
-    bool wrote = false;
-    while (true) {
-        DWORD flags = 0;
-        LONGLONG ts = 0;
-        ComPtr<IMFSample> sample;
-        if (FAILED(reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags, &ts, &sample))) break;
-        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
-        if (sample && SUCCEEDED(writer->WriteSample(streamIdx, sample.Get()))) wrote = true;
-    }
-
-    if (!wrote || FAILED(writer->Finalize()) || !MoveFileExW(tmpPath.c_str(), dstPath, MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileW(tmpPath.c_str());
-        return srcPath;
-    }
-    CoFreeUnusedLibraries();
-    return dstPath;
 }
 
-static HRESULT SetMediaEngineSourceBuffered(IMFMediaEngine* engine, const std::wstring& videoPath)
+void MonitorVideoHost::MaybeStartAsyncTranscode(const std::wstring& srcPath)
 {
-    if (!engine || videoPath.empty()) return E_INVALIDARG;
-
-    wchar_t uriBuf[1024]{};
-    DWORD uriLen = ARRAYSIZE(uriBuf);
-    BSTR bstrSrc = nullptr;
-    if (SUCCEEDED(UrlCreateFromPathW(videoPath.c_str(), uriBuf, &uriLen, 0))) {
-        bstrSrc = SysAllocString(uriBuf);
-    } else {
-        bstrSrc = SysAllocString(videoPath.c_str());
+    StopTranscodeThread();
+    long monW = std::max(1L, m_monRect.right - m_monRect.left);
+    long monH = std::max(1L, m_monRect.bottom - m_monRect.top);
+    ScreenCacheProbe spec = ProbeScreenMatchedCache(srcPath, monW, monH);
+    if (!spec.needsTranscode || GetFileAttributesW(spec.cachePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return;
     }
 
-    // Buffer videos <= 64 MB into RAM so looping never causes continuous SSD reads (0 MB/s disk)
-    HRESULT hr = E_FAIL;
-    HANDLE hFile = CreateFileW(videoPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hFile != INVALID_HANDLE_VALUE) {
-        LARGE_INTEGER fsz{};
-        if (GetFileSizeEx(hFile, &fsz) && fsz.QuadPart > 0 && fsz.QuadPart <= 64LL * 1024LL * 1024LL) {
-            std::vector<BYTE> buf(static_cast<size_t>(fsz.QuadPart));
-            DWORD got = 0;
-            if (ReadFile(hFile, buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr) && got == buf.size()) {
-                ComPtr<IStream> memStream;
-                memStream.Attach(SHCreateMemStream(buf.data(), got));
-                if (memStream) {
-                    ComPtr<IMFByteStream> mfStream;
-                    ComPtr<IMFMediaEngineEx> engineEx;
-                    if (SUCCEEDED(MFCreateMFByteStreamOnStream(memStream.Get(), &mfStream)) &&
-                        SUCCEEDED(engine->QueryInterface(IID_PPV_ARGS(&engineEx))))
-                    {
-                        ComPtr<IMFAttributes> bsAttrs;
-                        if (SUCCEEDED(mfStream.As(&bsAttrs))) {
-                            // Hint MIME/extension so Media Foundation picks the right demuxer immediately
-                            bsAttrs->SetString(MF_BYTESTREAM_ORIGIN_NAME, videoPath.c_str());
-                        }
-                        hr = engineEx->SetSourceFromByteStream(mfStream.Get(), bstrSrc);
-                    }
+    m_transcodeCancel.store(false);
+    HWND notifyWnd = m_controlHwnd;
+    m_transcodeThread = std::thread([this, srcPath, spec, notifyWnd]() {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (TranscodeScreenMatchedFile(srcPath, spec, m_transcodeCancel) && !m_transcodeCancel.load()) {
+            std::lock_guard<std::mutex> lk(m_mediaMtx);
+            if (!m_transcodeCancel.load() &&
+                m_activeSceneId == SceneId::None &&
+                _wcsicmp(m_videoPath.c_str(), srcPath.c_str()) == 0 &&
+                m_mediaEngine &&
+                _wcsicmp(m_loadedMediaPath.c_str(), spec.cachePath.c_str()) != 0)
+            {
+                if (SUCCEEDED(SetMediaEngineSourceBuffered(m_mediaEngine.Get(), spec.cachePath))) {
+                    m_loadedMediaPath = spec.cachePath;
+                    if (!m_paused.load()) m_mediaEngine->Play();
                 }
             }
         }
-        CloseHandle(hFile);
-    }
-
-    if (FAILED(hr)) {
-        hr = engine->SetSource(bstrSrc);
-    }
-    SysFreeString(bstrSrc);
-    return hr;
+        CoUninitialize();
+        (void)notifyWnd;
+    });
 }
 
-bool MonitorVideoHost::InitMediaEngine(const std::wstring& videoPath, const SurfaceSettings& surf)
+bool MonitorVideoHost::InitMediaEngine(const std::wstring& videoPath, const SurfaceSettings& surf, bool loopVideo)
 {
     if (videoPath.empty() || GetFileAttributesW(videoPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
         return false;
@@ -528,7 +673,7 @@ bool MonitorVideoHost::InitMediaEngine(const std::wstring& videoPath, const Surf
     MFCreateAttributes(&attrs, 4);
 
     ComPtr<MediaEngineNotify> notify;
-    notify.Attach(new MediaEngineNotify());
+    notify.Attach(new MediaEngineNotify(m_controlHwnd, m_isPrimary && !loopVideo));
     attrs->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, notify.Get());
     attrs->SetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM);
     if (m_dxgiManager) {
@@ -538,50 +683,131 @@ bool MonitorVideoHost::InitMediaEngine(const std::wstring& videoPath, const Surf
     hr = factory->CreateInstance(0, attrs.Get(), &m_mediaEngine);
     if (FAILED(hr)) return false;
 
-    m_mediaEngine->SetLoop(TRUE);
+    m_mediaEngine->SetLoop(loopVideo ? TRUE : FALSE);
     m_mediaEngine->SetAutoPlay(TRUE);
-    m_mediaEngine->SetMuted(surf.muted ? TRUE : FALSE);
-    m_mediaEngine->SetVolume(surf.muted ? 0.0 : std::clamp(surf.volume, 0.0, 1.0));
+    bool effMuted = m_muted || m_externalMuted.load();
+    m_mediaEngine->SetMuted(effMuted ? TRUE : FALSE);
+    m_mediaEngine->SetVolume(effMuted ? 0.0 : std::clamp(surf.volume, 0.0, 1.0));
     m_mediaEngine->SetPlaybackRate(std::clamp(surf.playbackSpeed, 0.25, 4.0));
 
-    std::wstring effectivePath = EnsureScreenMatchedVideo(
-        videoPath,
-        std::max(1L, m_monRect.right - m_monRect.left),
-        std::max(1L, m_monRect.bottom - m_monRect.top));
+    long monW = std::max(1L, m_monRect.right - m_monRect.left);
+    long monH = std::max(1L, m_monRect.bottom - m_monRect.top);
+    ScreenCacheProbe spec = ProbeScreenMatchedCache(videoPath, monW, monH);
+    std::wstring effectivePath = (spec.needsTranscode && GetFileAttributesW(spec.cachePath.c_str()) != INVALID_FILE_ATTRIBUTES)
+        ? spec.cachePath
+        : videoPath;
+
     hr = SetMediaEngineSourceBuffered(m_mediaEngine.Get(), effectivePath);
     if (FAILED(hr)) return false;
 
+    m_loadedMediaPath = effectivePath;
     m_mediaEngine->Play();
     return true;
 }
 
-void MonitorVideoHost::UpdateSettings(const PrysloConfig& cfg, const std::wstring& videoPath)
+bool MonitorVideoHost::ApplySource(const std::wstring& srcPath, const SurfaceSettings& surf, bool loopVideo)
 {
-    m_stretch = cfg.desktop.stretch;
+    if (const auto* scene = FindSceneByUri(srcPath)) {
+        if (m_mediaEngine) {
+            m_mediaEngine->Pause();
+            m_mediaEngine->Shutdown();
+            m_mediaEngine.Reset();
+        }
+        m_loadedMediaPath.clear();
+        if (!m_sceneRenderer) {
+            m_sceneRenderer = std::make_unique<InteractiveSceneRenderer>();
+            if (!m_sceneRenderer->Initialize(m_d3dDevice.Get(), m_d3dContext.Get())) {
+                m_sceneRenderer.reset();
+                return false;
+            }
+        }
+        bool effMuted = m_muted || m_externalMuted.load();
+        m_sceneRenderer->SetScene(scene->id);
+        m_sceneRenderer->SetSpeed(static_cast<float>(surf.playbackSpeed));
+        m_sceneRenderer->SetSynthSoundEnabled(!effMuted && !m_paused.load(), static_cast<float>(m_volume));
+        m_activeSceneId = scene->id;
+        m_sceneUsesAudio = scene->usesAudio;
+        m_sceneUsesIcons = scene->usesIcons;
+        m_videoPath = srcPath;
+
+        if (m_sceneUsesIcons && !m_iconTracker) {
+            m_iconTracker = std::make_unique<DesktopIconTracker>();
+        }
+        if (m_sceneUsesAudio && !m_sceneAudio) {
+            m_sceneAudio = std::make_unique<WasapiSpectrumCapture>();
+        }
+        if (m_sceneAudio) {
+            m_sceneAudio->SetActive(m_sceneUsesAudio && !m_paused.load());
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_dcompMtx);
+            if (!m_oledBlackout.load()) {
+                UpdateDimLayer(m_dimOpacity.load());
+            }
+        }
+        return true;
+    }
+
+    m_activeSceneId = SceneId::None;
+    m_sceneUsesAudio = false;
+    m_sceneUsesIcons = false;
+    if (m_sceneAudio) {
+        m_sceneAudio->SetActive(false);
+    }
+
+    if (!m_mediaEngine) {
+        if (!InitMediaEngine(srcPath, surf, loopVideo)) return false;
+    } else {
+        long monW = std::max(1L, m_monRect.right - m_monRect.left);
+        long monH = std::max(1L, m_monRect.bottom - m_monRect.top);
+        ScreenCacheProbe spec = ProbeScreenMatchedCache(srcPath, monW, monH);
+        std::wstring effectivePath = (spec.needsTranscode && GetFileAttributesW(spec.cachePath.c_str()) != INVALID_FILE_ATTRIBUTES)
+            ? spec.cachePath
+            : srcPath;
+        m_mediaEngine->SetLoop(loopVideo ? TRUE : FALSE);
+        SetMediaEngineSourceBuffered(m_mediaEngine.Get(), effectivePath);
+        m_loadedMediaPath = effectivePath;
+    }
+    m_videoPath = srcPath;
+    if (!m_paused.load() && m_mediaEngine) {
+        m_mediaEngine->Play();
+    }
+    MaybeStartAsyncTranscode(srcPath);
+    return true;
+}
+
+void MonitorVideoHost::UpdateSettings(const PrysloConfig& cfg, const std::wstring& videoPath, bool loopVideo)
+{
     const auto& activeSurf = cfg.desktopExtra.syncWithLock ? cfg.lock : cfg.desktop;
+
+    double newDim = std::clamp(activeSurf.dimOpacity, 0.0, 0.85);
     m_trimStartSec.store(std::max(0.0, activeSurf.trimStartSec));
     m_trimEndSec.store(std::max(0.0, activeSurf.trimEndSec));
-    m_loopFadeSec.store(std::clamp(cfg.desktop.loopFadeSec, 0.0, 2.0));
+    m_loopFadeSec.store(std::clamp(activeSurf.loopFadeSec, 0.0, 2.0));
     m_parallaxStrength.store(std::clamp(cfg.desktopExtra.parallaxStrength, 0.0, 1.0));
     m_oledPixelShift.store(cfg.desktopExtra.oledPixelShift);
 
-    m_muted = cfg.desktop.muted || (cfg.desktopExtra.audioPrimaryOnly && !m_isPrimary);
-    m_volume = std::clamp(cfg.desktop.volume, 0.0, 1.0);
-
     {
         std::lock_guard<std::mutex> lock(m_dcompMtx);
-        if (std::abs(m_dimOpacity - cfg.desktop.dimOpacity) > 0.005) {
-            m_dimOpacity = std::clamp(cfg.desktop.dimOpacity, 0.0, 0.85);
+        if (std::abs(m_dimOpacity.load() - newDim) > 0.005) {
+            m_dimOpacity.store(newDim);
             if (!m_oledBlackout.load()) {
-                UpdateDimLayer(m_dimOpacity);
+                UpdateDimLayer(newDim);
             }
         }
-        if (m_isPrimary && (cfg.desktopExtra.widgetEnabled || cfg.desktopExtra.visualizerEnabled)) {
+        m_chameleonEnabled.store(cfg.desktopExtra.chameleonAccent);
+        const bool wantOverlay = cfg.desktopExtra.widgetEnabled || cfg.desktopExtra.visualizerEnabled ||
+                                 cfg.desktopExtra.nowPlayingWidget || cfg.desktopExtra.pomodoroEnabled;
+        if (m_isPrimary && wantOverlay) {
             if (!m_overlay) {
-                int monW = std::max(1L, m_monRect.right - m_monRect.left);
-                int monH = std::max(1L, m_monRect.bottom - m_monRect.top);
+                int anchorX = m_overlayAnchorRect.left - m_monRect.left;
+                int anchorY = m_overlayAnchorRect.top - m_monRect.top;
+                int anchorW = std::max(1L, m_overlayAnchorRect.right - m_overlayAnchorRect.left);
+                int anchorH = std::max(1L, m_overlayAnchorRect.bottom - m_overlayAnchorRect.top);
                 m_overlay = std::make_unique<DesktopOverlayRenderer>();
-                if (!m_overlay->Initialize(m_d3dDevice.Get(), m_dcompDevice.Get(), m_rootVisual.Get(), monW, monH)) {
+                if (!m_overlay->Initialize(m_d3dDevice.Get(), m_dcompDevice.Get(), m_rootVisual.Get(),
+                    anchorX, anchorY, anchorW, anchorH, m_dpiScale))
+                {
                     m_overlay.reset();
                 }
             }
@@ -591,7 +817,13 @@ void MonitorVideoHost::UpdateSettings(const PrysloConfig& cfg, const std::wstrin
                     cfg.desktopExtra.widgetShowClock,
                     cfg.desktopExtra.widgetShowStats,
                     cfg.desktopExtra.visualizerEnabled,
-                    cfg.desktopExtra.visualizerOpacity);
+                    cfg.desktopExtra.visualizerOpacity,
+                    cfg.desktopExtra.nowPlayingWidget,
+                    cfg.desktopExtra.pomodoroEnabled,
+                    cfg.desktopExtra.pomodoroWorkMin,
+                    cfg.desktopExtra.pomodoroBreakMin,
+                    cfg.desktopExtra.ambientSound,
+                    cfg.desktopExtra.chameleonAccent);
             }
         } else if (m_overlay) {
             m_overlay->Shutdown();
@@ -602,29 +834,39 @@ void MonitorVideoHost::UpdateSettings(const PrysloConfig& cfg, const std::wstrin
     SYSTEM_POWER_STATUS sps{};
     GetSystemPowerStatus(&sps);
     bool onBattery = (sps.ACLineStatus == 0);
-    m_targetFps = cfg.desktop.fpsCap;
-    if (onBattery && cfg.power.batteryFpsCap > 0 &&
-        (m_targetFps == 0 || cfg.power.batteryFpsCap < m_targetFps))
-    {
-        m_targetFps = cfg.power.batteryFpsCap;
+    int fps = activeSurf.fpsCap;
+    if (onBattery && cfg.power.batteryFpsCap > 0 && (fps == 0 || cfg.power.batteryFpsCap < fps)) {
+        fps = cfg.power.batteryFpsCap;
     }
+    m_targetFps.store(fps);
 
-    if (m_mediaEngine) {
-        bool effMuted = m_muted || m_externalMuted.load();
-        m_mediaEngine->SetMuted(effMuted ? TRUE : FALSE);
-        m_mediaEngine->SetVolume(effMuted ? 0.0 : m_volume);
-        m_mediaEngine->SetPlaybackRate(std::clamp(cfg.desktop.playbackSpeed, 0.25, 4.0));
+    bool sourceChanged = false;
+    {
+        std::lock_guard<std::mutex> lk(m_mediaMtx);
+        m_stretch = activeSurf.stretch;
+        m_loopVideo = loopVideo;
+        m_muted = activeSurf.muted || (cfg.desktopExtra.audioPrimaryOnly && !m_isPrimary);
+        m_volume = std::clamp(activeSurf.volume, 0.0, 1.0);
+        m_playbackSpeed = std::clamp(activeSurf.playbackSpeed, 0.25, 4.0);
 
         if (!videoPath.empty() && _wcsicmp(videoPath.c_str(), m_videoPath.c_str()) != 0) {
-            m_videoPath = videoPath;
-            std::wstring effectivePath = EnsureScreenMatchedVideo(
-                videoPath,
-                std::max(1L, m_monRect.right - m_monRect.left),
-                std::max(1L, m_monRect.bottom - m_monRect.top));
-            SetMediaEngineSourceBuffered(m_mediaEngine.Get(), effectivePath);
-            if (!m_paused.load()) m_mediaEngine->Play();
+            sourceChanged = true;
+            ApplySource(videoPath, activeSurf, loopVideo);
+        } else if (m_sceneRenderer && m_activeSceneId != SceneId::None) {
+            bool effMuted = m_muted || m_externalMuted.load();
+            m_sceneRenderer->SetSpeed(static_cast<float>(m_playbackSpeed));
+            m_sceneRenderer->SetSynthSoundEnabled(!effMuted && !m_paused.load(), static_cast<float>(m_volume));
+        }
+
+        if (m_mediaEngine) {
+            bool effMuted = m_muted || m_externalMuted.load();
+            m_mediaEngine->SetLoop(loopVideo ? TRUE : FALSE);
+            m_mediaEngine->SetMuted(effMuted ? TRUE : FALSE);
+            m_mediaEngine->SetVolume(effMuted ? 0.0 : m_volume);
+            m_mediaEngine->SetPlaybackRate(m_playbackSpeed);
         }
     }
+    (void)sourceChanged;
 }
 
 void MonitorVideoHost::SetPaused(bool paused)
@@ -632,12 +874,25 @@ void MonitorVideoHost::SetPaused(bool paused)
     bool prev = m_paused.exchange(paused);
     if (prev == paused) return;
 
-    if (m_mediaEngine) {
-        if (paused) {
-            m_mediaEngine->Pause();
-        } else {
-            m_mediaEngine->Play();
+    {
+        std::lock_guard<std::mutex> lk(m_mediaMtx);
+        if (m_sceneAudio) {
+            m_sceneAudio->SetActive(!paused && m_activeSceneId != SceneId::None && m_sceneUsesAudio);
         }
+        if (m_sceneRenderer) {
+            bool effMuted = m_muted || m_externalMuted.load();
+            m_sceneRenderer->SetSynthSoundEnabled(!effMuted && !paused, static_cast<float>(m_volume));
+        }
+        if (m_mediaEngine) {
+            if (paused) {
+                m_mediaEngine->Pause();
+            } else {
+                m_mediaEngine->Play();
+            }
+        }
+    }
+    if (!paused) {
+        m_lastRenderHeartbeatMs.store(GetTickCount64());
     }
     if (m_wakeEvent) {
         SetEvent(m_wakeEvent);
@@ -649,33 +904,37 @@ void MonitorVideoHost::SetOledBlackout(bool blackout)
     bool prev = m_oledBlackout.exchange(blackout);
     if (prev == blackout) return;
     std::lock_guard<std::mutex> lock(m_dcompMtx);
-    UpdateDimLayer(blackout ? 1.0 : m_dimOpacity);
+    UpdateDimLayer(blackout ? 1.0 : m_dimOpacity.load());
 }
 
 void MonitorVideoHost::SetExternalMute(bool extMute)
 {
     bool prev = m_externalMuted.exchange(extMute);
     if (prev == extMute) return;
+    std::lock_guard<std::mutex> lk(m_mediaMtx);
+    bool effMuted = m_muted || extMute;
+    if (m_sceneRenderer) {
+        m_sceneRenderer->SetSynthSoundEnabled(!effMuted && !m_paused.load(), static_cast<float>(m_volume));
+    }
     if (m_mediaEngine) {
-        bool effMuted = m_muted || extMute;
         m_mediaEngine->SetMuted(effMuted ? TRUE : FALSE);
         m_mediaEngine->SetVolume(effMuted ? 0.0 : m_volume);
     }
 }
 
-void MonitorVideoHost::ComputeVideoRects(UINT vidW, UINT vidH, MFVideoNormalizedRect& outNormSrc, RECT& outDstRect) const
+void MonitorVideoHost::ComputeVideoRects(UINT vidW, UINT vidH, const std::wstring& stretch, MFVideoNormalizedRect& outNormSrc, RECT& outDstRect) const
 {
     int dstW = std::max(1L, m_monRect.right - m_monRect.left);
     int dstH = std::max(1L, m_monRect.bottom - m_monRect.top);
     outNormSrc = { 0.0f, 0.0f, 1.0f, 1.0f };
     outDstRect = { 0, 0, dstW, dstH };
 
-    if (vidW == 0 || vidH == 0 || m_stretch == L"stretch") return;
+    if (vidW == 0 || vidH == 0 || stretch == L"stretch") return;
 
     double vidAspect = static_cast<double>(vidW) / static_cast<double>(vidH);
     double dstAspect = static_cast<double>(dstW) / static_cast<double>(dstH);
 
-    if (m_stretch == L"fit") {
+    if (stretch == L"fit") {
         if (vidAspect > dstAspect) {
             int scaledH = static_cast<int>(dstW / vidAspect);
             int padY = (dstH - scaledH) / 2;
@@ -686,7 +945,6 @@ void MonitorVideoHost::ComputeVideoRects(UINT vidW, UINT vidH, MFVideoNormalized
             outDstRect = { padX, 0, padX + scaledW, dstH };
         }
     } else {
-        // Default "fill" (UniformToFill): center-crop source cleanly without distortion
         if (vidAspect > dstAspect) {
             float keepW = static_cast<float>(dstAspect / vidAspect);
             float margin = (1.0f - keepW) * 0.5f;
@@ -701,6 +959,7 @@ void MonitorVideoHost::ComputeVideoRects(UINT vidW, UINT vidH, MFVideoNormalized
 
 void MonitorVideoHost::StartRenderThread()
 {
+    m_lastRenderHeartbeatMs.store(GetTickCount64());
     m_running.store(true);
     m_renderThread = CreateThread(nullptr, 0, RenderThreadEntry, this, 0, nullptr);
 }
@@ -710,7 +969,14 @@ void MonitorVideoHost::StopRenderThread()
     m_running.store(false);
     if (m_wakeEvent) SetEvent(m_wakeEvent);
     if (m_renderThread) {
-        WaitForSingleObject(m_renderThread, 2000);
+        DWORD wr = WaitForSingleObject(m_renderThread, 3500);
+        if (wr == WAIT_TIMEOUT) {
+            DesktopLog(L"StopRenderThread timed out (>3500ms); requesting clean self-restart.");
+            CloseHandle(m_renderThread);
+            m_renderThread = nullptr;
+            RequestDesktopSelfRestart();
+            return;
+        }
         CloseHandle(m_renderThread);
         m_renderThread = nullptr;
     }
@@ -731,6 +997,9 @@ void MonitorVideoHost::RenderLoop()
         hTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
     }
 
+    LARGE_INTEGER qpcFreq{};
+    QueryPerformanceFrequency(&qpcFreq);
+
     const MFARGB blackBg{ 0, 0, 0, 255 };
     auto trimWorkingSet = [this]() {
         if (m_d3dDevice) {
@@ -745,8 +1014,11 @@ void MonitorVideoHost::RenderLoop()
     ULONGLONG startTick = GetTickCount64();
     bool didWarmupTrim = false;
     bool didPauseTrim = false;
+    int consecutiveErrors = 0;
 
     while (m_running.load()) {
+        m_lastRenderHeartbeatMs.store(GetTickCount64());
+
         if (m_paused.load()) {
             if (!didPauseTrim) {
                 {
@@ -757,64 +1029,206 @@ void MonitorVideoHost::RenderLoop()
                 didPauseTrim = true;
             }
             WaitForSingleObject(m_wakeEvent, INFINITE);
+            m_lastRenderHeartbeatMs.store(GetTickCount64());
             continue;
         }
         didPauseTrim = false;
 
-        if (m_mediaEngine && m_swapChain) {
-            // Enforce loop trim points & smooth dip-to-black loop fade
-            double trimStart = m_trimStartSec.load();
-            double trimEnd = m_trimEndSec.load();
-            double fadeSec = m_loopFadeSec.load();
-            double curT = m_mediaEngine->GetCurrentTime();
-            double durT = m_mediaEngine->GetDuration();
-            double endT = (trimEnd > trimStart + 0.1 && (durT <= 0.0 || trimEnd < durT)) ? trimEnd : durT;
+        LARGE_INTEGER frameStart{};
+        QueryPerformanceCounter(&frameStart);
 
-            if (trimEnd > trimStart + 0.1 || trimStart > 0.05) {
-                if (curT < trimStart - 0.05) {
-                    m_mediaEngine->SetCurrentTime(trimStart);
-                    curT = trimStart;
-                } else if (trimEnd > trimStart + 0.1 && endT > trimStart + 0.1 && curT >= endT) {
-                    m_mediaEngine->SetCurrentTime(trimStart);
-                    curT = trimStart;
-                }
-            }
+        bool deviceLost = false;
+        bool isSceneFrame = false;
+        bool shouldPresent = false;
+        ComPtr<IDXGISwapChain1> presentChain;
+        {
+            std::lock_guard<std::mutex> mediaLk(m_mediaMtx);
+            if (!m_running.load()) break;
 
-            if (!m_oledBlackout.load()) {
-                double targetDim = m_dimOpacity;
-                if (fadeSec > 0.05 && endT > trimStart + fadeSec + 0.2) {
-                    double half = fadeSec * 0.5;
-                    double distEnd = std::max(0.0, endT - curT);
-                    double distStart = std::max(0.0, curT - trimStart);
-                    double minDist = std::min(distEnd, distStart);
-                    if (minDist < half) {
-                        double t = 1.0 - (minDist / half); // 0 -> 1 at boundary
-                        targetDim = m_dimOpacity + (0.94 - m_dimOpacity) * (t * t);
+            if (m_activeSceneId != SceneId::None && m_sceneRenderer && m_swapChain) {
+                isSceneFrame = true;
+                float monW = static_cast<float>(std::max(1L, m_monRect.right - m_monRect.left));
+                float monH = static_cast<float>(std::max(1L, m_monRect.bottom - m_monRect.top));
+
+                POINT pt{};
+                GetCursorPos(&pt);
+                bool onMonitor = (pt.x >= m_monRect.left && pt.x < m_monRect.right &&
+                                  pt.y >= m_monRect.top && pt.y < m_monRect.bottom);
+                float curX = std::clamp((pt.x - m_monRect.left) / monW, 0.0f, 1.0f);
+                float curY = std::clamp((pt.y - m_monRect.top) / monH, 0.0f, 1.0f);
+                bool leftDown = false;
+                if (onMonitor && ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0)) {
+                    HWND hAt = WindowFromPoint(pt);
+                    HWND hRoot = hAt ? GetAncestor(hAt, GA_ROOT) : nullptr;
+                    wchar_t cls[64]{};
+                    if (hRoot) GetClassNameW(hRoot, cls, ARRAYSIZE(cls));
+                    if (!hAt || _wcsicmp(cls, L"Progman") == 0 || _wcsicmp(cls, L"WorkerW") == 0 ||
+                        _wcsicmp(cls, L"PrysloDesktopHost") == 0)
+                    {
+                        leftDown = true;
                     }
                 }
-                if (std::abs(targetDim - m_effectiveDimOpacity) > 0.01) {
-                    std::lock_guard<std::mutex> lock(m_dcompMtx);
-                    UpdateDimLayer(targetDim);
+
+                if (m_sceneUsesIcons && m_iconTracker) {
+                    m_iconTracker->PollIfDue(m_monRect, curX, curY, onMonitor);
+                    const auto& icons = m_iconTracker->Icons();
+                    m_sceneRenderer->SetIcons(
+                        icons.empty() ? nullptr : reinterpret_cast<const float*>(icons.data()),
+                        static_cast<int>(icons.size()),
+                        m_iconTracker->HoverIndex());
+                } else {
+                    m_sceneRenderer->SetIcons(nullptr, 0, -1);
                 }
-            }
 
-            LONGLONG pts = 0;
-            if (m_mediaEngine->OnVideoStreamTick(&pts) == S_OK) {
-                DWORD vw = 0, vh = 0;
-                m_mediaEngine->GetNativeVideoSize(&vw, &vh);
-
-                MFVideoNormalizedRect normSrc{};
-                RECT dstRect{};
-                ComputeVideoRects(vw, vh, normSrc, dstRect);
+                if (m_sceneUsesAudio && m_sceneAudio) {
+                    const auto& bands = m_sceneAudio->SampleBands();
+                    auto avgRange = [&](size_t a, size_t b) {
+                        float sum = 0.0f;
+                        for (size_t i = a; i < b && i < bands.size(); ++i) sum += bands[i];
+                        return (b > a) ? (sum / static_cast<float>(b - a)) : 0.0f;
+                    };
+                    float bass = avgRange(0, 4);
+                    float mid = avgRange(4, 13);
+                    float treble = avgRange(13, 24);
+                    float energy = bass * 0.50f + mid * 0.35f + treble * 0.15f;
+                    m_sceneRenderer->SetAudio(bass, mid, treble, energy);
+                } else {
+                    m_sceneRenderer->SetAudio(0.0f, 0.0f, 0.0f, 0.0f);
+                }
 
                 ComPtr<ID3D11Texture2D> backBuf;
-                if (SUCCEEDED(m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuf)))) {
-                    HRESULT hr = m_mediaEngine->TransferVideoFrame(backBuf.Get(), &normSrc, &dstRect, &blackBg);
-                    if (SUCCEEDED(hr)) {
-                        m_swapChain->Present(1, 0);
+                HRESULT hrBuf = m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuf));
+                if (hrBuf == DXGI_ERROR_DEVICE_REMOVED || hrBuf == DXGI_ERROR_DEVICE_RESET) {
+                    deviceLost = true;
+                } else if (SUCCEEDED(hrBuf) && backBuf) {
+                    m_sceneRenderer->UpdateAndRender(
+                        backBuf.Get(),
+                        static_cast<UINT>(monW),
+                        static_cast<UINT>(monH),
+                        curX, curY, onMonitor, leftDown);
+                    presentChain = m_swapChain;
+                    shouldPresent = true;
+                } else if (FAILED(hrBuf)) {
+                    if (m_d3dDevice && m_d3dDevice->GetDeviceRemovedReason() != S_OK) {
+                        deviceLost = true;
+                    } else {
+                        ++consecutiveErrors;
+                    }
+                }
+            } else if (m_mediaEngine && m_swapChain) {
+                double trimStart = m_trimStartSec.load();
+                double trimEnd = m_trimEndSec.load();
+                double fadeSec = m_loopFadeSec.load();
+                double curT = m_mediaEngine->GetCurrentTime();
+                double durT = m_mediaEngine->GetDuration();
+                double endT = (trimEnd > trimStart + 0.1 && (durT <= 0.0 || trimEnd < durT)) ? trimEnd : durT;
+
+                if (trimEnd > trimStart + 0.1 || trimStart > 0.05) {
+                    if (curT < trimStart - 0.05) {
+                        m_mediaEngine->SetCurrentTime(trimStart);
+                        curT = trimStart;
+                    } else if (trimEnd > trimStart + 0.1 && endT > trimStart + 0.1 && curT >= endT) {
+                        if (!m_loopVideo && m_isPrimary && m_controlHwnd) {
+                            PostMessageW(m_controlHwnd, WM_PRYSLO_NEXT_TRACK, 0, 0);
+                        } else {
+                            m_mediaEngine->SetCurrentTime(trimStart);
+                            curT = trimStart;
+                        }
+                    }
+                }
+
+                if (!m_oledBlackout.load()) {
+                    double baseDim = m_dimOpacity.load();
+                    double targetDim = baseDim;
+                    if (fadeSec > 0.05 && endT > trimStart + fadeSec + 0.2) {
+                        double half = fadeSec * 0.5;
+                        double distEnd = std::max(0.0, endT - curT);
+                        double distStart = std::max(0.0, curT - trimStart);
+                        double minDist = std::min(distEnd, distStart);
+                        if (minDist < half) {
+                            double t = 1.0 - (minDist / half);
+                            targetDim = baseDim + (0.94 - baseDim) * (t * t);
+                        }
+                    }
+                    if (std::abs(targetDim - m_effectiveDimOpacity.load()) > 0.01) {
+                        std::lock_guard<std::mutex> lock(m_dcompMtx);
+                        UpdateDimLayer(targetDim);
+                    }
+                }
+
+                LONGLONG pts = 0;
+                if (m_mediaEngine->OnVideoStreamTick(&pts) == S_OK) {
+                    DWORD vw = 0, vh = 0;
+                    m_mediaEngine->GetNativeVideoSize(&vw, &vh);
+
+                    MFVideoNormalizedRect normSrc{};
+                    RECT dstRect{};
+                    ComputeVideoRects(vw, vh, m_stretch, normSrc, dstRect);
+
+                    ComPtr<ID3D11Texture2D> backBuf;
+                    HRESULT hrBuf = m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuf));
+                    if (hrBuf == DXGI_ERROR_DEVICE_REMOVED || hrBuf == DXGI_ERROR_DEVICE_RESET) {
+                        deviceLost = true;
+                    } else if (SUCCEEDED(hrBuf) && backBuf) {
+                        HRESULT hrXfer = m_mediaEngine->TransferVideoFrame(backBuf.Get(), &normSrc, &dstRect, &blackBg);
+                        if (SUCCEEDED(hrXfer)) {
+                            presentChain = m_swapChain;
+                            shouldPresent = true;
+                        } else if (hrXfer == DXGI_ERROR_DEVICE_REMOVED || hrXfer == DXGI_ERROR_DEVICE_RESET) {
+                            deviceLost = true;
+                        } else if (m_d3dDevice && m_d3dDevice->GetDeviceRemovedReason() != S_OK) {
+                            deviceLost = true;
+                        } else {
+                            ++consecutiveErrors;
+                        }
+                    } else if (FAILED(hrBuf)) {
+                        if (m_d3dDevice && m_d3dDevice->GetDeviceRemovedReason() != S_OK) {
+                            deviceLost = true;
+                        } else {
+                            ++consecutiveErrors;
+                        }
                     }
                 }
             }
+        }
+
+        // Present outside m_mediaMtx so UI Pause/Settings/Shutdown never stall behind VSync/DWM
+        bool occludedWait = false;
+        if (shouldPresent && presentChain && !deviceLost) {
+            HRESULT hrPres = presentChain->Present(1, 0);
+            if (hrPres == DXGI_STATUS_OCCLUDED) {
+                consecutiveErrors = 0;
+                occludedWait = true;
+            } else if (hrPres == DXGI_ERROR_DEVICE_REMOVED || hrPres == DXGI_ERROR_DEVICE_RESET) {
+                deviceLost = true;
+            } else if (FAILED(hrPres)) {
+                if (m_d3dDevice && m_d3dDevice->GetDeviceRemovedReason() != S_OK) {
+                    deviceLost = true;
+                } else {
+                    ++consecutiveErrors;
+                }
+            } else {
+                consecutiveErrors = 0;
+            }
+        }
+
+        if (!deviceLost && consecutiveErrors >= 5) {
+            DesktopLog(L"RenderLoop hit 5 consecutive DXGI errors -> requesting host rebuild.");
+            deviceLost = true;
+        }
+
+        m_lastRenderHeartbeatMs.store(GetTickCount64());
+
+        if (deviceLost) {
+            DesktopLog(L"DXGI device lost in MonitorVideoHost -> requesting host rebuild.");
+            if (m_controlHwnd) PostMessageW(m_controlHwnd, WM_PRYSLO_REBUILD, 0, 0);
+            break;
+        }
+
+        if (occludedWait) {
+            if (m_wakeEvent) WaitForSingleObject(m_wakeEvent, 120);
+            else Sleep(120);
+            continue;
         }
 
         // Lightweight GPU-composited cursor parallax, OLED pixel-shift, and optional D2D1 overlay
@@ -858,23 +1272,48 @@ void MonitorVideoHost::RenderLoop()
                     D2D_MATRIX_3X2_F mat = { sc, 0.0f, 0.0f, sc, tx, ty };
 
                     std::lock_guard<std::mutex> lock(m_dcompMtx);
-                    ComPtr<IDCompositionMatrixTransform> xform;
-                    if (SUCCEEDED(m_dcompDevice->CreateMatrixTransform(&xform))) {
-                        xform->SetMatrix(mat);
-                        m_videoVisual->SetTransform(xform.Get());
+                    if (!m_parallaxXform) {
+                        m_dcompDevice->CreateMatrixTransform(&m_parallaxXform);
+                    }
+                    if (m_parallaxXform) {
+                        m_parallaxXform->SetMatrix(mat);
+                        if (!m_parallaxTransformAttached) {
+                            m_videoVisual->SetTransform(m_parallaxXform.Get());
+                            m_parallaxTransformAttached = true;
+                        }
                         m_dcompDevice->Commit();
                     }
                 }
             } else if (m_appliedParallaxStrength > 0.0f && m_dcompDevice && m_videoVisual) {
                 m_appliedParallaxStrength = 0.0f;
-                std::lock_guard<std::mutex> lock(m_dcompMtx);
-                m_videoVisual->SetTransform(nullptr);
-                m_dcompDevice->Commit();
+                if (m_parallaxTransformAttached) {
+                    std::lock_guard<std::mutex> lock(m_dcompMtx);
+                    m_videoVisual->SetTransform(nullptr);
+                    m_parallaxTransformAttached = false;
+                    m_dcompDevice->Commit();
+                }
             }
 
-            if (m_overlay) {
+            {
+                static ULONGLONG s_lastColorTick = 0;
+                ULONGLONG nowC = GetTickCount64();
+                if (m_isPrimary && m_chameleonEnabled.load() && (nowC - s_lastColorTick >= 2500)) {
+                    s_lastColorTick = nowC;
+                    COLORREF nextAcc = RGB(10, 132, 255);
+                    if (m_sceneRenderer && m_activeSceneId != SceneId::None) {
+                        nextAcc = WallpaperColorExtractor::SceneAccentForHour(m_activeSceneId);
+                    } else if (m_swapChain && m_d3dDevice && m_d3dContext) {
+                        ComPtr<ID3D11Texture2D> bb;
+                        if (SUCCEEDED(m_swapChain->GetBuffer(0, IID_PPV_ARGS(&bb)))) {
+                            nextAcc = m_colorExtractor.SampleTextureAccent(m_d3dDevice.Get(), m_d3dContext.Get(), bb.Get());
+                        }
+                    }
+                    m_latestAccent.store(nextAcc);
+                    if (m_overlay) m_overlay->SetAccentColor(nextAcc);
+                }
+
                 std::lock_guard<std::mutex> lock(m_dcompMtx);
-                m_overlay->Tick(false);
+                if (m_overlay) m_overlay->Tick(false);
             }
         }
 
@@ -883,17 +1322,29 @@ void MonitorVideoHost::RenderLoop()
             trimWorkingSet();
         }
 
-        int fps = m_targetFps > 0 ? m_targetFps : 60;
-        // Poll OnVideoStreamTick at 2x target rate (min 8ms) to avoid beat-frequency frame judder
-        DWORD intervalMs = static_cast<DWORD>(std::clamp(1000 / (fps * 2), 8, 20));
-        if (hTimer) {
-            LARGE_INTEGER due{};
-            due.QuadPart = -static_cast<LONGLONG>(intervalMs) * 10000LL;
-            SetWaitableTimer(hTimer, &due, 0, nullptr, nullptr, FALSE);
-            HANDLE waits[2] = { hTimer, m_wakeEvent };
-            WaitForMultipleObjects(2, waits, FALSE, intervalMs + 5);
-        } else {
-            Sleep(intervalMs);
+        int fps = m_targetFps.load();
+        if (fps <= 0) fps = 60;
+        double targetIntervalMs = isSceneFrame
+            ? std::clamp(1000.0 / static_cast<double>(fps), 4.0, 66.0)
+            : std::clamp(1000.0 / static_cast<double>(fps * 2), 4.0, 20.0);
+
+        // Account for time already spent (including VSync Present(1,0)) so 60fps scenes stay 60fps instead of halving to 30fps
+        LARGE_INTEGER frameEnd{};
+        QueryPerformanceCounter(&frameEnd);
+        double elapsedMs = static_cast<double>(frameEnd.QuadPart - frameStart.QuadPart) * 1000.0 /
+                           static_cast<double>(std::max(1LL, qpcFreq.QuadPart));
+        double remainingMs = targetIntervalMs - elapsedMs;
+        if (remainingMs >= 1.5) {
+            DWORD waitMs = static_cast<DWORD>(remainingMs);
+            if (hTimer) {
+                LARGE_INTEGER due{};
+                due.QuadPart = -static_cast<LONGLONG>(remainingMs * 10000.0);
+                SetWaitableTimer(hTimer, &due, 0, nullptr, nullptr, FALSE);
+                HANDLE waits[2] = { hTimer, m_wakeEvent };
+                WaitForMultipleObjects(2, waits, FALSE, waitMs + 5);
+            } else {
+                Sleep(waitMs);
+            }
         }
     }
 
@@ -902,22 +1353,43 @@ void MonitorVideoHost::RenderLoop()
 
 void MonitorVideoHost::Shutdown()
 {
+    StopTranscodeThread();
     StopRenderThread();
 
-    if (m_overlay) {
-        m_overlay->Shutdown();
-        m_overlay.reset();
+    {
+        std::lock_guard<std::mutex> lk(m_mediaMtx);
+        if (m_sceneAudio) {
+            m_sceneAudio->SetActive(false);
+            m_sceneAudio.reset();
+        }
+        if (m_sceneRenderer) {
+            m_sceneRenderer->Shutdown();
+            m_sceneRenderer.reset();
+        }
+        if (m_iconTracker) {
+            m_iconTracker->Shutdown();
+            m_iconTracker.reset();
+        }
+        if (m_mediaEngine) {
+            m_mediaEngine->Shutdown();
+            m_mediaEngine.Reset();
+        }
     }
-    if (m_mediaEngine) {
-        m_mediaEngine->Shutdown();
-        m_mediaEngine.Reset();
+    {
+        std::lock_guard<std::mutex> lk(m_dcompMtx);
+        if (m_overlay) {
+            m_overlay->Shutdown();
+            m_overlay.reset();
+        }
+        m_dimSurface.Reset();
+        m_dimVisual.Reset();
+        m_parallaxXform.Reset();
+        m_parallaxTransformAttached = false;
+        m_videoVisual.Reset();
+        m_rootVisual.Reset();
+        m_dcompTarget.Reset();
+        m_dcompDevice.Reset();
     }
-    m_dimSurface.Reset();
-    m_dimVisual.Reset();
-    m_videoVisual.Reset();
-    m_rootVisual.Reset();
-    m_dcompTarget.Reset();
-    m_dcompDevice.Reset();
     m_swapChain.Reset();
     m_dxgiManager.Reset();
     m_d3dContext.Reset();
@@ -948,7 +1420,6 @@ DesktopHost DesktopEngineManager::DiscoverDesktopHost()
     DWORD_PTR res = 0;
     SendMessageTimeoutW(hProgman, 0x052C, 0xD, 0x1, SMTO_NORMAL, 1000, &res);
 
-    // Check Windows 11 24H2/26H2 RaisedDesktop topology first: SHELLDLL_DefView inside Progman
     HWND hDefView = FindWindowExW(hProgman, nullptr, L"SHELLDLL_DefView", nullptr);
     if (hDefView) {
         dh.parentWnd = hProgman;
@@ -958,7 +1429,6 @@ DesktopHost DesktopEngineManager::DiscoverDesktopHost()
         return dh;
     }
 
-    // Fallback to Windows 10 / pre-24H2 top-level WorkerW sibling search
     SendMessageTimeoutW(hProgman, 0x052C, 0, 0, SMTO_NORMAL, 1000, &res);
 
     struct SearchCtx { HWND workerTarget = nullptr; } ctx;
@@ -984,15 +1454,27 @@ DesktopHost DesktopEngineManager::DiscoverDesktopHost()
     return dh;
 }
 
+bool DesktopEngineManager::ShouldLoopDesktopVideo() const
+{
+    const auto& surf = m_cfg.desktopExtra.syncWithLock ? m_cfg.lock : m_cfg.desktop;
+    if (surf.sourceMode != L"folder" || surf.folderPath.empty()) return true;
+    if (surf.playlistIntervalSec > 0 || surf.playlistOrder == L"fixed") return true;
+    auto files = EnumerateFolderVideos(surf.folderPath);
+    return files.size() <= 1;
+}
+
 std::wstring DesktopEngineManager::ResolveVideoForMonitor(const std::wstring& devName, size_t idx)
 {
     if (m_cfg.desktopExtra.syncWithLock) {
         return PickPlaylistVideo(m_cfg.lock, m_playlistIdx, false);
     }
 
+    auto isValidSource = [](const std::wstring& p) {
+        return !p.empty() && (IsSceneUri(p) || GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES);
+    };
+
     auto it = m_cfg.desktopExtra.monitorVideos.find(devName);
-    if (it != m_cfg.desktopExtra.monitorVideos.end() &&
-        GetFileAttributesW(it->second.c_str()) != INVALID_FILE_ATTRIBUTES)
+    if (it != m_cfg.desktopExtra.monitorVideos.end() && isValidSource(it->second))
     {
         return it->second;
     }
@@ -1000,7 +1482,7 @@ std::wstring DesktopEngineManager::ResolveVideoForMonitor(const std::wstring& de
     if (!m_currentVirtualDesktopId.empty()) {
         for (const auto& [vdId, vdPath] : m_cfg.desktopExtra.virtualDesktopVideos) {
             if (_wcsicmp(vdId.c_str(), m_currentVirtualDesktopId.c_str()) == 0 &&
-                GetFileAttributesW(vdPath.c_str()) != INVALID_FILE_ATTRIBUTES)
+                isValidSource(vdPath))
             {
                 return vdPath;
             }
@@ -1026,6 +1508,12 @@ bool DesktopEngineManager::Start()
 
     Stop();
     m_cfg = LoadConfig();
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(kConfigPath, GetFileExInfoStandard, &fad)) {
+            m_lastConfigWrite = fad.ftLastWriteTime;
+        }
+    }
     m_currentVirtualDesktopId = GetCurrentVirtualDesktopId();
     if (!m_cfg.desktop.enabled && !m_cfg.desktopExtra.syncWithLock) {
         DesktopLog(L"Desktop engine disabled in config.");
@@ -1038,29 +1526,38 @@ bool DesktopEngineManager::Start()
         return false;
     }
 
-    struct MonEntry { HMONITOR hMon; RECT rc; std::wstring dev; bool primary; };
+    struct MonEntry { HMONITOR hMon; RECT rc; std::wstring dev; bool primary; float dpiScale; };
     std::vector<MonEntry> monitors;
     EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hMon, HDC, LPRECT, LPARAM lp) -> BOOL {
         MONITORINFOEXW mi{};
         mi.cbSize = sizeof(mi);
         if (GetMonitorInfoW(hMon, &mi)) {
             auto* list = reinterpret_cast<std::vector<MonEntry>*>(lp);
-            list->push_back({ hMon, mi.rcMonitor, mi.szDevice, (mi.dwFlags & MONITORINFOF_PRIMARY) != 0 });
+            list->push_back({ hMon, mi.rcMonitor, mi.szDevice, (mi.dwFlags & MONITORINFOF_PRIMARY) != 0,
+                              QueryMonitorDpiScale(hMon) });
         }
         return TRUE;
     }, reinterpret_cast<LPARAM>(&monitors));
 
+    bool loopVideo = ShouldLoopDesktopVideo();
+
     if (m_cfg.desktopExtra.spanMonitors && monitors.size() > 1) {
         RECT unionRc = monitors[0].rc;
+        RECT primRc = monitors[0].rc;
         HMONITOR primMon = monitors[0].hMon;
-        for (size_t i = 1; i < monitors.size(); ++i) {
-            UnionRect(&unionRc, &unionRc, &monitors[i].rc);
-            if (monitors[i].primary) primMon = monitors[i].hMon;
+        float primDpi = monitors[0].dpiScale;
+        for (size_t i = 0; i < monitors.size(); ++i) {
+            if (i > 0) UnionRect(&unionRc, &unionRc, &monitors[i].rc);
+            if (monitors[i].primary) {
+                primMon = monitors[i].hMon;
+                primRc = monitors[i].rc;
+                primDpi = monitors[i].dpiScale;
+            }
         }
         std::wstring video = ResolveVideoForMonitor(L"SPAN", 0);
         if (!video.empty()) {
-            auto player = std::make_unique<MonitorVideoHost>(primMon, unionRc, L"SPAN", true);
-            if (player->Initialize(host, m_cfg, video)) {
+            auto player = std::make_unique<MonitorVideoHost>(primMon, unionRc, L"SPAN", true, primRc, primDpi, m_controlHwnd);
+            if (player->Initialize(host, m_cfg, video, loopVideo)) {
                 m_hosts.push_back(std::move(player));
             }
         }
@@ -1069,8 +1566,10 @@ bool DesktopEngineManager::Start()
             std::wstring video = ResolveVideoForMonitor(monitors[i].dev, i);
             if (video.empty()) continue;
 
-            auto player = std::make_unique<MonitorVideoHost>(monitors[i].hMon, monitors[i].rc, monitors[i].dev, monitors[i].primary);
-            if (player->Initialize(host, m_cfg, video)) {
+            auto player = std::make_unique<MonitorVideoHost>(
+                monitors[i].hMon, monitors[i].rc, monitors[i].dev, monitors[i].primary,
+                monitors[i].rc, monitors[i].dpiScale, m_controlHwnd);
+            if (player->Initialize(host, m_cfg, video, loopVideo)) {
                 wchar_t msg[512]{};
                 swprintf_s(msg, L"Monitor '%s' (%ldx%ld) playing '%s'.",
                     monitors[i].dev.c_str(),
@@ -1090,28 +1589,62 @@ bool DesktopEngineManager::Start()
 
 void DesktopEngineManager::Stop()
 {
+    m_taskbarStyler.RestoreDefault();
+    m_ambientSynth.Shutdown();
+    if (m_iconsHiddenByPryslo || m_iconsManualHidden) {
+        DesktopIconTracker::SetDesktopIconsVisible(true);
+        m_iconsHiddenByPryslo = false;
+        m_iconsManualHidden = false;
+    }
     m_hosts.clear();
+}
+
+void DesktopEngineManager::ToggleDesktopIcons()
+{
+    bool currentlyVisible = DesktopIconTracker::AreDesktopIconsVisible();
+    m_iconsManualHidden = currentlyVisible;
+    m_iconsHiddenByPryslo = false;
+    DesktopIconTracker::SetDesktopIconsVisible(!currentlyVisible);
+}
+
+void DesktopEngineManager::TogglePomodoro()
+{
+    for (auto& h : m_hosts) {
+        h->TogglePomodoro();
+    }
 }
 
 void DesktopEngineManager::ReloadConfig()
 {
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(kConfigPath, GetFileExInfoStandard, &fad)) {
+            m_lastConfigWrite = fad.ftLastWriteTime;
+        }
+    }
     PrysloConfig next = LoadConfig();
+    const auto& curSurf = m_cfg.desktopExtra.syncWithLock ? m_cfg.lock : m_cfg.desktop;
+    const auto& nxtSurf = next.desktopExtra.syncWithLock ? next.lock : next.desktop;
+
     bool needRebuild = (next.desktop.enabled != m_cfg.desktop.enabled) ||
                        (next.desktopExtra.syncWithLock != m_cfg.desktopExtra.syncWithLock) ||
-                       (next.desktop.hardwareDecode != m_cfg.desktop.hardwareDecode) ||
+                       (nxtSurf.hardwareDecode != curSurf.hardwareDecode) ||
                        (next.desktopExtra.preferIntegratedGpu != m_cfg.desktopExtra.preferIntegratedGpu) ||
                        (next.desktopExtra.spanMonitors != m_cfg.desktopExtra.spanMonitors) ||
                        (m_hosts.empty() && (next.desktop.enabled || next.desktopExtra.syncWithLock));
     m_cfg = next;
 
     if (needRebuild) {
-        Start();
+        if (FindWindowW(L"Progman", nullptr) != nullptr || !m_hosts.empty()) {
+            Start();
+        }
         return;
     }
 
+    bool loopVideo = ShouldLoopDesktopVideo();
     for (size_t i = 0; i < m_hosts.size(); ++i) {
         std::wstring vid = ResolveVideoForMonitor(m_hosts[i]->DeviceName(), i);
-        m_hosts[i]->UpdateSettings(m_cfg, vid);
+        m_hosts[i]->UpdateSettings(m_cfg, vid, loopVideo);
     }
     EvaluatePauseAndOcclusion();
 }
@@ -1120,6 +1653,16 @@ void DesktopEngineManager::OnDisplayChanged()
 {
     DesktopLog(L"Display topology changed -> rebuilding monitor hosts.");
     Start();
+}
+
+void DesktopEngineManager::OnWallpaperSettingChanged()
+{
+    if (m_hosts.empty()) return;
+    DesktopHost host = DiscoverDesktopHost();
+    if (!host.parentWnd) return;
+    for (auto& h : m_hosts) {
+        h->ReassertZOrder(host);
+    }
 }
 
 void DesktopEngineManager::OnSessionLockChanged(bool locked)
@@ -1151,9 +1694,10 @@ void DesktopEngineManager::NextPlaylistTrack()
     const auto& surf = m_cfg.desktopExtra.syncWithLock ? m_cfg.lock : m_cfg.desktop;
     PickPlaylistVideo(surf, m_playlistIdx, true);
     m_lastTrackSwitchTick = GetTickCount64();
+    bool loopVideo = ShouldLoopDesktopVideo();
     for (size_t i = 0; i < m_hosts.size(); ++i) {
         std::wstring vid = ResolveVideoForMonitor(m_hosts[i]->DeviceName(), i);
-        m_hosts[i]->UpdateSettings(m_cfg, vid);
+        m_hosts[i]->UpdateSettings(m_cfg, vid, loopVideo);
     }
     EvaluatePauseAndOcclusion();
 }
@@ -1196,14 +1740,58 @@ static bool IsAnyPauseAppRunning(const std::wstring& pauseAppsCsv)
     return matched;
 }
 
-static bool IsShellClass(const wchar_t* cls)
+static bool IsShellOrOverlayClass(const wchar_t* cls)
 {
     return _wcsicmp(cls, L"Progman") == 0 ||
            _wcsicmp(cls, L"WorkerW") == 0 ||
            _wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
            _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
            _wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+           _wcsicmp(cls, L"EdgeUiInputWndClass") == 0 ||
+           _wcsicmp(cls, L"EdgeUiInputTopWndClass") == 0 ||
+           _wcsicmp(cls, L"Xaml_WindowedPopupClass") == 0 ||
+           _wcsicmp(cls, L"Windows.UI.Input.InputSite.WindowClass") == 0 ||
+           _wcsicmp(cls, L"PopupHost") == 0 ||
+           _wcsicmp(cls, L"ForegroundStaging") == 0 ||
+           _wcsicmp(cls, L"Shell_InputSwitchTopLevelWindow") == 0 ||
            _wcsicmp(cls, L"PrysloDesktopVideoSurface") == 0;
+}
+
+static bool IsForegroundWindowFullscreen()
+{
+    HWND fg = GetForegroundWindow();
+    if (!fg || !IsWindowVisible(fg) || IsIconic(fg)) return false;
+
+    BOOL cloaked = FALSE;
+    DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+    if (cloaked) return false;
+
+    LONG_PTR ex = GetWindowLongPtrW(fg, GWL_EXSTYLE);
+    if (ex & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) return false;
+    if ((ex & WS_EX_LAYERED) && (ex & WS_EX_NOACTIVATE)) return false;
+
+    wchar_t cls[128]{};
+    GetClassNameW(fg, cls, ARRAYSIZE(cls));
+    if (IsShellOrOverlayClass(cls)) return false;
+
+    HMONITOR hMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+    if (!hMon) return false;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hMon, &mi)) return false;
+
+    RECT wndRc{};
+    if (FAILED(DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &wndRc, sizeof(wndRc)))) {
+        GetWindowRect(fg, &wndRc);
+    }
+    RECT inter{};
+    if (!IntersectRect(&inter, &wndRc, &mi.rcMonitor)) return false;
+
+    double monArea = static_cast<double>(std::max(1L, mi.rcMonitor.right - mi.rcMonitor.left)) *
+                     static_cast<double>(std::max(1L, mi.rcMonitor.bottom - mi.rcMonitor.top));
+    double interArea = static_cast<double>(std::max(0L, inter.right - inter.left)) *
+                       static_cast<double>(std::max(0L, inter.bottom - inter.top));
+    return (interArea / monArea) >= 0.90;
 }
 
 static bool IsOtherAudioSessionActive()
@@ -1252,16 +1840,44 @@ static bool IsOtherAudioSessionActive()
 void DesktopEngineManager::EvaluatePauseAndOcclusion()
 {
     if (m_inStart) return;
+
+    // Poll config.json timestamp (~1Hz) so updates from Session 0 service or elevated/unelevated callers always apply
+    ULONGLONG nowTick = GetTickCount64();
+    if (m_lastConfigCheckTick == 0 || nowTick - m_lastConfigCheckTick >= 1000) {
+        m_lastConfigCheckTick = nowTick;
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(kConfigPath, GetFileExInfoStandard, &fad)) {
+            if (fad.ftLastWriteTime.dwLowDateTime != m_lastConfigWrite.dwLowDateTime ||
+                fad.ftLastWriteTime.dwHighDateTime != m_lastConfigWrite.dwHighDateTime)
+            {
+                ReloadConfig();
+                return;
+            }
+        }
+    }
+
     if (m_hosts.empty()) {
-        ULONGLONG now = GetTickCount64();
         if ((m_cfg.desktop.enabled || m_cfg.desktopExtra.syncWithLock) &&
-            (m_lastRetryTick == 0 || now - m_lastRetryTick >= 2000) &&
+            (m_lastRetryTick == 0 || nowTick - m_lastRetryTick >= 2000) &&
             FindWindowW(L"Progman", nullptr) != nullptr)
         {
-            m_lastRetryTick = now;
+            m_lastRetryTick = nowTick;
             Start();
         }
         return;
+    }
+
+    // Watchdog: if any active (unpaused) render thread stopped updating its heartbeat for >= 4.5s, rebuild hosts
+    for (const auto& h : m_hosts) {
+        if (!h->IsPaused()) {
+            ULONGLONG lastHb = h->LastRenderHeartbeatMs();
+            if (lastHb > 0 && nowTick > lastHb && (nowTick - lastHb) >= 4500) {
+                DesktopLog(L"Render watchdog detected stalled frame loop (>=4500ms); rebuilding hosts.");
+                m_lastPauseReason.clear();
+                Start();
+                return;
+            }
+        }
     }
 
     SYSTEM_POWER_STATUS sps{};
@@ -1269,19 +1885,18 @@ void DesktopEngineManager::EvaluatePauseAndOcclusion()
     bool onBattery = (sps.ACLineStatus == 0);
     bool batterySaver = (sps.SystemStatusFlag == 1);
 
-    // Check Virtual Desktop switch (Windows 11 per-desktop live wallpaper)
     if (!m_cfg.desktopExtra.virtualDesktopVideos.empty()) {
         std::wstring curVd = GetCurrentVirtualDesktopId();
         if (!curVd.empty() && _wcsicmp(curVd.c_str(), m_currentVirtualDesktopId.c_str()) != 0) {
             m_currentVirtualDesktopId = curVd;
+            bool loopVideo = ShouldLoopDesktopVideo();
             for (size_t i = 0; i < m_hosts.size(); ++i) {
                 std::wstring vid = ResolveVideoForMonitor(m_hosts[i]->DeviceName(), i);
-                m_hosts[i]->UpdateSettings(m_cfg, vid);
+                m_hosts[i]->UpdateSettings(m_cfg, vid, loopVideo);
             }
         }
     }
 
-    // Check OLED idle blackout
     bool oledIdle = false;
     if (m_cfg.desktopExtra.oledIdleMinutes > 0) {
         LASTINPUTINFO lii{};
@@ -1295,8 +1910,6 @@ void DesktopEngineManager::EvaluatePauseAndOcclusion()
     }
     for (auto& h : m_hosts) h->SetOledBlackout(oledIdle);
 
-    // Throttle process snapshot & WASAPI session enumeration to every 1.5s
-    ULONGLONG nowTick = GetTickCount64();
     if (m_lastHeavyCheckTick == 0 || nowTick - m_lastHeavyCheckTick >= 1500) {
         m_lastHeavyCheckTick = nowTick;
         m_cachedAppPause = IsAnyPauseAppRunning(m_cfg.desktopExtra.pauseApps);
@@ -1306,57 +1919,108 @@ void DesktopEngineManager::EvaluatePauseAndOcclusion()
     bool extMute = m_cfg.desktopExtra.autoMuteOnOtherAudio && !m_cfg.desktop.muted && m_cachedExtMute;
     for (auto& h : m_hosts) h->SetExternalMute(extMute);
 
-    bool globalPause =
-        oledIdle ||
-        m_manualPaused ||
-        m_sessionLocked ||
-        m_remoteSession ||
-        (m_cfg.power.pauseOnDisplayOff && !m_displayOn) ||
-        (m_cfg.power.pauseOnBatterySaver && batterySaver) ||
-        (m_cfg.power.pauseOnBattery && onBattery);
+    std::wstring pauseReason;
+    if (oledIdle) pauseReason = L"paused:oled";
+    else if (m_manualPaused) pauseReason = L"paused:manual";
+    else if (m_sessionLocked) pauseReason = L"paused:locked";
+    else if (m_remoteSession) pauseReason = L"paused:remote";
+    else if (m_cfg.power.pauseOnDisplayOff && !m_displayOn) pauseReason = L"paused:displayOff";
+    else if (m_cfg.power.pauseOnBatterySaver && batterySaver) pauseReason = L"paused:batterySaver";
+    else if (m_cfg.power.pauseOnBattery && onBattery) pauseReason = L"paused:battery";
+
+    bool globalPause = !pauseReason.empty();
 
     if (!globalPause && m_cfg.desktopExtra.pauseOnFullscreen) {
         QUERY_USER_NOTIFICATION_STATE quns{};
         if (SUCCEEDED(SHQueryUserNotificationState(&quns))) {
-            if (quns == QUNS_BUSY || quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE) {
+            if (quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE ||
+                (quns == QUNS_BUSY && IsForegroundWindowFullscreen()))
+            {
                 globalPause = true;
+                pauseReason = L"paused:fullscreen";
             }
         }
     }
 
     if (!globalPause && !m_cfg.desktopExtra.pauseApps.empty() && m_cachedAppPause) {
         globalPause = true;
+        pauseReason = L"paused:pauseApp";
     }
 
     if (globalPause) {
+        if (pauseReason != m_lastPauseReason) {
+            m_lastPauseReason = pauseReason;
+            DesktopLog((L"Desktop playback state -> " + pauseReason).c_str());
+        }
         for (auto& h : m_hosts) h->SetPaused(true);
+        m_ambientSynth.Configure(m_cfg.desktopExtra.ambientSound, m_cfg.desktopExtra.ambientVolume, true);
+        COLORREF accent = m_hosts.empty() ? RGB(10, 132, 255) : m_hosts[0]->LatestAccent();
+        m_taskbarStyler.Apply(m_cfg.desktopExtra.taskbarStyle, m_cfg.desktopExtra.taskbarDynamicOpaque, true, accent);
         return;
     }
 
-    // Playlist interval auto-rotation (when folder mode + playlistIntervalSec > 0)
     const auto& activeSurf = m_cfg.desktopExtra.syncWithLock ? m_cfg.lock : m_cfg.desktop;
     if (activeSurf.sourceMode == L"folder" && activeSurf.playlistIntervalSec > 0) {
-        ULONGLONG now = GetTickCount64();
-        if (now - m_lastTrackSwitchTick >= static_cast<ULONGLONG>(activeSurf.playlistIntervalSec) * 1000ULL) {
+        if (nowTick - m_lastTrackSwitchTick >= static_cast<ULONGLONG>(activeSurf.playlistIntervalSec) * 1000ULL) {
             NextPlaylistTrack();
             return;
         }
     }
 
-    // Per-monitor & 8x6 grid multi-window occlusion scan
+    // Per-monitor & 8x6 grid multi-window occlusion scan (handles cross-monitor windows & SPAN mode)
+    struct OccTarget {
+        RECT workRc;
+        bool occluded = false;
+        uint64_t gridMask = 0;
+    };
     struct OccCtx {
-        const std::vector<std::unique_ptr<MonitorVideoHost>>* hosts;
-        std::vector<bool> occluded;
-        std::vector<uint64_t> gridMasks;
+        std::vector<OccTarget> targets;
+        std::vector<size_t> targetToHost;
         bool checkMax;
-    } ctx{ &m_hosts, std::vector<bool>(m_hosts.size(), false), std::vector<uint64_t>(m_hosts.size(), 0), m_cfg.desktopExtra.pauseOnMaximized };
+    } ctx;
+    ctx.checkMax = m_cfg.desktopExtra.pauseOnMaximized;
 
     if (ctx.checkMax) {
+        bool hasSpan = (m_hosts.size() == 1 && m_hosts[0]->DeviceName() == L"SPAN");
+        if (hasSpan) {
+            struct SpanAddCtx { OccCtx* occ; } sc{ &ctx };
+            EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hMon, HDC, LPRECT, LPARAM lp) -> BOOL {
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                if (GetMonitorInfoW(hMon, &mi)) {
+                    auto* s = reinterpret_cast<SpanAddCtx*>(lp);
+                    s->occ->targets.push_back({ mi.rcWork, false, 0 });
+                    s->occ->targetToHost.push_back(0);
+                }
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&sc));
+        } else {
+            for (size_t i = 0; i < m_hosts.size(); ++i) {
+                RECT workRc = m_hosts[i]->Rect();
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                if (m_hosts[i]->Monitor() && GetMonitorInfoW(m_hosts[i]->Monitor(), &mi)) {
+                    workRc = mi.rcWork;
+                }
+                ctx.targets.push_back({ workRc, false, 0 });
+                ctx.targetToHost.push_back(i);
+            }
+        }
+
         EnumWindows([](HWND hWnd, LPARAM lp) -> BOOL {
             if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return TRUE;
 
             LONG_PTR ex = GetWindowLongPtrW(hWnd, GWL_EXSTYLE);
-            if (ex & WS_EX_TOOLWINDOW) return TRUE;
+            if (ex & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) return TRUE;
+            if ((ex & WS_EX_LAYERED) && (ex & WS_EX_NOACTIVATE)) return TRUE;
+
+            if (ex & WS_EX_LAYERED) {
+                BYTE alpha = 255;
+                DWORD flags = 0;
+                if (GetLayeredWindowAttributes(hWnd, nullptr, &alpha, &flags) && (flags & LWA_ALPHA) && alpha < 25) {
+                    return TRUE;
+                }
+            }
 
             BOOL cloaked = FALSE;
             DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
@@ -1364,52 +2028,44 @@ void DesktopEngineManager::EvaluatePauseAndOcclusion()
 
             wchar_t cls[128]{};
             GetClassNameW(hWnd, cls, ARRAYSIZE(cls));
-            if (IsShellClass(cls)) return TRUE;
+            if (IsShellOrOverlayClass(cls)) return TRUE;
 
             RECT wndRc{};
             if (FAILED(DwmGetWindowAttribute(hWnd, DWMWA_EXTENDED_FRAME_BOUNDS, &wndRc, sizeof(wndRc)))) {
                 GetWindowRect(hWnd, &wndRc);
             }
+            if (wndRc.right <= wndRc.left || wndRc.bottom <= wndRc.top) return TRUE;
 
-            HMONITOR hMon = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONULL);
             auto* c = reinterpret_cast<OccCtx*>(lp);
-            for (size_t i = 0; i < c->hosts->size(); ++i) {
-                if (c->occluded[i]) continue;
-                bool isSpan = ((*c->hosts)[i]->DeviceName() == L"SPAN");
-                if (!isSpan && (*c->hosts)[i]->Monitor() != hMon) continue;
-
-                RECT workRc = (*c->hosts)[i]->Rect();
-                if (!isSpan) {
-                    MONITORINFO mi{};
-                    mi.cbSize = sizeof(mi);
-                    if (GetMonitorInfoW(hMon, &mi)) workRc = mi.rcWork;
-                }
+            for (size_t i = 0; i < c->targets.size(); ++i) {
+                auto& tgt = c->targets[i];
+                if (tgt.occluded) continue;
 
                 RECT inter{};
-                if (IntersectRect(&inter, &wndRc, &workRc)) {
-                    long rw = std::max(1L, workRc.right - workRc.left);
-                    long rh = std::max(1L, workRc.bottom - workRc.top);
+                if (IntersectRect(&inter, &wndRc, &tgt.workRc)) {
+                    long rw = std::max(1L, tgt.workRc.right - tgt.workRc.left);
+                    long rh = std::max(1L, tgt.workRc.bottom - tgt.workRc.top);
                     double workArea = static_cast<double>(rw) * static_cast<double>(rh);
-                    double interArea = static_cast<double>(std::max(0L, inter.right - inter.left) * std::max(0L, inter.bottom - inter.top));
-                    if (IsZoomed(hWnd) || (interArea / workArea) >= 0.94) {
-                        c->occluded[i] = true;
+                    double interArea = static_cast<double>(std::max(0L, inter.right - inter.left)) *
+                                       static_cast<double>(std::max(0L, inter.bottom - inter.top));
+                    if ((IsZoomed(hWnd) && (interArea / workArea) >= 0.5) || (interArea / workArea) >= 0.94) {
+                        tgt.occluded = true;
                         continue;
                     }
-                    // Mark 8x6 grid cells whose centers fall inside this window
                     for (int gy = 0; gy < 6; ++gy) {
-                        long cy = workRc.top + (rh * (gy * 2 + 1)) / 12;
+                        long cy = tgt.workRc.top + (rh * (gy * 2 + 1)) / 12;
                         if (cy < inter.top || cy >= inter.bottom) continue;
                         for (int gx = 0; gx < 8; ++gx) {
-                            long cx = workRc.left + (rw * (gx * 2 + 1)) / 16;
+                            long cx = tgt.workRc.left + (rw * (gx * 2 + 1)) / 16;
                             if (cx >= inter.left && cx < inter.right) {
-                                c->gridMasks[i] |= (1ULL << (gy * 8 + gx));
+                                tgt.gridMask |= (1ULL << (gy * 8 + gx));
                             }
                         }
                     }
                     int covered = 0;
-                    for (int k = 0; k < 48; ++k) if (c->gridMasks[i] & (1ULL << k)) ++covered;
+                    for (int k = 0; k < 48; ++k) if (tgt.gridMask & (1ULL << k)) ++covered;
                     if (covered >= 43) {
-                        c->occluded[i] = true;
+                        tgt.occluded = true;
                     }
                 }
             }
@@ -1417,8 +2073,60 @@ void DesktopEngineManager::EvaluatePauseAndOcclusion()
         }, reinterpret_cast<LPARAM>(&ctx));
     }
 
+    std::vector<bool> hostOccluded(m_hosts.size(), !ctx.targets.empty());
+    if (!ctx.targets.empty()) {
+        for (size_t h = 0; h < m_hosts.size(); ++h) {
+            bool anyMon = false;
+            bool allMonOccluded = true;
+            for (size_t t = 0; t < ctx.targets.size(); ++t) {
+                if (ctx.targetToHost[t] == h) {
+                    anyMon = true;
+                    if (!ctx.targets[t].occluded) allMonOccluded = false;
+                }
+            }
+            hostOccluded[h] = anyMon && allMonOccluded;
+        }
+    } else {
+        std::fill(hostOccluded.begin(), hostOccluded.end(), false);
+    }
+
+    bool allOccluded = !hostOccluded.empty();
     for (size_t i = 0; i < m_hosts.size(); ++i) {
-        m_hosts[i]->SetPaused(ctx.occluded[i]);
+        if (!hostOccluded[i]) allOccluded = false;
+        m_hosts[i]->SetPaused(hostOccluded[i]);
+    }
+
+    // Apply taskbar styling, procedural ambient audio, and Clean-Desk icon auto-hide
+    COLORREF accent = m_hosts.empty() ? RGB(10, 132, 255) : m_hosts[0]->LatestAccent();
+    m_taskbarStyler.Apply(m_cfg.desktopExtra.taskbarStyle, m_cfg.desktopExtra.taskbarDynamicOpaque, allOccluded, accent);
+    m_ambientSynth.Configure(m_cfg.desktopExtra.ambientSound, m_cfg.desktopExtra.ambientVolume, allOccluded);
+
+    if (!m_iconsManualHidden) {
+        if (m_cfg.desktopExtra.cleanDeskIdleSec > 0 && !allOccluded) {
+            LASTINPUTINFO lii{};
+            lii.cbSize = sizeof(lii);
+            if (GetLastInputInfo(&lii)) {
+                DWORD idleMs = GetTickCount() - lii.dwTime;
+                if (idleMs >= static_cast<DWORD>(m_cfg.desktopExtra.cleanDeskIdleSec) * 1000UL) {
+                    if (!m_iconsHiddenByPryslo) {
+                        DesktopIconTracker::SetDesktopIconsVisible(false);
+                        m_iconsHiddenByPryslo = true;
+                    }
+                } else if (m_iconsHiddenByPryslo && idleMs < 1500) {
+                    DesktopIconTracker::SetDesktopIconsVisible(true);
+                    m_iconsHiddenByPryslo = false;
+                }
+            }
+        } else if (m_iconsHiddenByPryslo) {
+            DesktopIconTracker::SetDesktopIconsVisible(true);
+            m_iconsHiddenByPryslo = false;
+        }
+    }
+
+    std::wstring endReason = allOccluded ? L"paused:maximized" : L"active";
+    if (endReason != m_lastPauseReason) {
+        m_lastPauseReason = endReason;
+        DesktopLog((L"Desktop playback state -> " + endReason).c_str());
     }
 }
 

@@ -3,6 +3,7 @@
 #include "../common/InteractiveSceneRenderer.h"
 #include "../common/JsonConfig.h"
 #include "../common/SceneCatalog.h"
+#include "LockStudioOverlay.h"
 
 #include <unknwn.h>
 #include <ocidl.h>
@@ -56,6 +57,8 @@ struct FrameServerSurface {
     float scaleX{ 1.0f };
     float scaleY{ 1.0f };
     std::wstring stretch{ L"fill" };
+    winrt::weak_ref<winrt::Windows::UI::Xaml::Controls::SwapChainPanel> panel;
+    winrt::event_token scaleToken{};
 };
 
 struct LockSceneSurface {
@@ -78,6 +81,8 @@ struct LockSceneSurface {
     float scaleY{ 1.0f };
     HANDLE wakeEvent{ nullptr };
     std::thread renderThread;
+    winrt::weak_ref<winrt::Windows::UI::Xaml::Controls::SwapChainPanel> panel;
+    winrt::event_token scaleToken{};
 
     ~LockSceneSurface()
     {
@@ -151,7 +156,7 @@ private:
     bool IsEnergySaverActive() const;
     bool IsOnBattery() const;
     int ComputeEffectiveFps(const PrysloConfig& cfg) const;
-    winrt::Windows::Media::Core::MediaSource CreateSourceFromSettings(const PrysloConfig& cfg, FILETIME* outStamp);
+    winrt::Windows::Media::Core::MediaSource CreateSourceFromSettings(const PrysloConfig& cfg, FILETIME* outStamp, bool advancePlaylist = false);
     bool AttachFrameServerSwapChain(
         const winrt::Windows::UI::Xaml::Controls::SwapChainPanel& panel,
         const winrt::Windows::UI::Xaml::FrameworkElement& visualPlayer,
@@ -185,6 +190,8 @@ private:
     std::wstring m_activeSourceMode;
     std::wstring m_activeFolderPath;
     std::wstring m_activeStretch;
+    double m_activeTrimStart{ 0.0 };
+    double m_activeTrimEnd{ 0.0 };
     bool m_forceNativeVideo{ false };
     int m_mediaRetryCount{ 0 };
     int m_treeScanCount{ 0 };
@@ -196,6 +203,9 @@ private:
     std::vector<winrt::Windows::UI::Xaml::Controls::Image> m_bgImages;
     std::vector<std::shared_ptr<FrameServerSurface>> m_frameServers;
     std::vector<std::shared_ptr<LockSceneSurface>> m_sceneSurfaces;
+    std::unique_ptr<LockStudioOverlay> m_studioOverlay;
+    winrt::Windows::UI::Xaml::FrameworkElement m_studioVisual{ nullptr };
+    void ApplyLockScreenStudioLayout();
 
     bool m_windowVisible{ true };
     bool m_lifecycleHooked{ false };

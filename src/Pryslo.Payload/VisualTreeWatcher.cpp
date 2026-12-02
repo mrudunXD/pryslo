@@ -191,10 +191,32 @@ void VisualTreeWatcher::UnadviseVisualTreeChange()
 
 void VisualTreeWatcher::ClearInjectedLayers()
 {
+    if (m_studioOverlay) {
+        m_studioOverlay->Shutdown();
+        m_studioOverlay.reset();
+    }
+    if (m_studioVisual) {
+        try {
+            if (auto parent = VisualTreeHelper::GetParent(m_studioVisual).try_as<Panel>()) {
+                uint32_t idx = 0;
+                if (parent.Children().IndexOf(m_studioVisual, idx)) {
+                    parent.Children().RemoveAt(idx);
+                }
+            }
+        } catch (...) {}
+        m_studioVisual = nullptr;
+    }
+
     for (auto& fs : m_frameServers) {
         if (fs) {
             fs->stopped.store(true);
             fs->paused.store(true);
+            if (fs->scaleToken.value != 0) {
+                try {
+                    if (auto p = fs->panel.get()) p.CompositionScaleChanged(fs->scaleToken);
+                } catch (...) {}
+                fs->scaleToken = {};
+            }
         }
     }
     for (auto& ss : m_sceneSurfaces) {
@@ -202,6 +224,12 @@ void VisualTreeWatcher::ClearInjectedLayers()
             ss->stop.store(true);
             ss->paused.store(false);
             if (ss->wakeEvent) SetEvent(ss->wakeEvent);
+            if (ss->scaleToken.value != 0) {
+                try {
+                    if (auto p = ss->panel.get()) p.CompositionScaleChanged(ss->scaleToken);
+                } catch (...) {}
+                ss->scaleToken = {};
+            }
         }
     }
     m_sceneSurfaces.clear();
@@ -310,14 +338,14 @@ void VisualTreeWatcher::QueueInjectForImage(const Image& targetImage)
         });
 }
 
-MediaSource VisualTreeWatcher::CreateSourceFromSettings(const PrysloConfig& cfg, FILETIME* outStamp)
+MediaSource VisualTreeWatcher::CreateSourceFromSettings(const PrysloConfig& cfg, FILETIME* outStamp, bool advancePlaylist)
 {
     // 1. Folder playlist mode: try up to 5 candidates cleanly; fall back to staged single video if inaccessible
     if (cfg.lock.sourceMode == L"folder" && !cfg.lock.folderPath.empty()) {
         auto files = EnumerateFolderVideos(cfg.lock.folderPath);
         size_t tries = std::min<size_t>(files.size(), 5);
         for (size_t t = 0; t < tries; ++t) {
-            std::wstring picked = PickPlaylistVideo(cfg.lock, m_playlistIdx);
+            std::wstring picked = PickPlaylistVideo(cfg.lock, m_playlistIdx, advancePlaylist || t > 0);
             if (picked.empty()) break;
             if (auto src = TryOpenStreamSource(picked)) {
                 wchar_t msg[512]{};
@@ -487,20 +515,24 @@ bool VisualTreeWatcher::AttachInteractiveSceneSwapChain(
     surf->targetFps.store(targetFps);
     surf->wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
-    auto applyMatrix = [surf]() {
-        if (!surf->swapChain2) return;
+    auto applyMatrix = [weakSurf = std::weak_ptr<LockSceneSurface>(surf)]() {
+        auto s = weakSurf.lock();
+        if (!s || !s->swapChain2) return;
         DXGI_MATRIX_3X2_F m{};
-        m._11 = 1.0f / (surf->scaleX > 0.25f ? surf->scaleX : 1.0f);
-        m._22 = 1.0f / (surf->scaleY > 0.25f ? surf->scaleY : 1.0f);
-        surf->swapChain2->SetMatrixTransform(&m);
+        m._11 = 1.0f / (s->scaleX > 0.25f ? s->scaleX : 1.0f);
+        m._22 = 1.0f / (s->scaleY > 0.25f ? s->scaleY : 1.0f);
+        s->swapChain2->SetMatrixTransform(&m);
     };
     applyMatrix();
 
-    panel.CompositionScaleChanged([surf, applyMatrix](SwapChainPanel const& p, auto const&) {
-        std::lock_guard<std::mutex> lock(surf->renderMutex);
-        if (surf->stop.load()) return;
-        surf->scaleX = p.CompositionScaleX() > 0.25f ? p.CompositionScaleX() : 1.0f;
-        surf->scaleY = p.CompositionScaleY() > 0.25f ? p.CompositionScaleY() : 1.0f;
+    surf->panel = winrt::make_weak(panel);
+    surf->scaleToken = panel.CompositionScaleChanged([weakSurf = std::weak_ptr<LockSceneSurface>(surf), applyMatrix](SwapChainPanel const& p, auto const&) {
+        auto s = weakSurf.lock();
+        if (!s) return;
+        std::lock_guard<std::mutex> lock(s->renderMutex);
+        if (s->stop.load()) return;
+        s->scaleX = p.CompositionScaleX() > 0.25f ? p.CompositionScaleX() : 1.0f;
+        s->scaleY = p.CompositionScaleY() > 0.25f ? p.CompositionScaleY() : 1.0f;
         applyMatrix();
     });
 
@@ -645,20 +677,24 @@ bool VisualTreeWatcher::AttachFrameServerSwapChain(
     fs->stretch = stretch;
     fs->targetFps.store(targetFps);
 
-    auto applyMatrix = [fs]() {
-        if (!fs->swapChain2) return;
+    auto applyMatrix = [weakFs = std::weak_ptr<FrameServerSurface>(fs)]() {
+        auto f = weakFs.lock();
+        if (!f || !f->swapChain2) return;
         DXGI_MATRIX_3X2_F m{};
-        m._11 = 1.0f / (fs->scaleX > 0.25f ? fs->scaleX : 1.0f);
-        m._22 = 1.0f / (fs->scaleY > 0.25f ? fs->scaleY : 1.0f);
-        fs->swapChain2->SetMatrixTransform(&m);
+        m._11 = 1.0f / (f->scaleX > 0.25f ? f->scaleX : 1.0f);
+        m._22 = 1.0f / (f->scaleY > 0.25f ? f->scaleY : 1.0f);
+        f->swapChain2->SetMatrixTransform(&m);
     };
     applyMatrix();
 
-    panel.CompositionScaleChanged([fs, applyMatrix](SwapChainPanel const& p, auto const&) {
-        std::lock_guard<std::mutex> lock(fs->renderMutex);
-        if (fs->stopped.load()) return;
-        fs->scaleX = p.CompositionScaleX() > 0.25f ? p.CompositionScaleX() : 1.0f;
-        fs->scaleY = p.CompositionScaleY() > 0.25f ? p.CompositionScaleY() : 1.0f;
+    fs->panel = winrt::make_weak(panel);
+    fs->scaleToken = panel.CompositionScaleChanged([weakFs = std::weak_ptr<FrameServerSurface>(fs), applyMatrix](SwapChainPanel const& p, auto const&) {
+        auto f = weakFs.lock();
+        if (!f) return;
+        std::lock_guard<std::mutex> lock(f->renderMutex);
+        if (f->stopped.load()) return;
+        f->scaleX = p.CompositionScaleX() > 0.25f ? p.CompositionScaleX() : 1.0f;
+        f->scaleY = p.CompositionScaleY() > 0.25f ? p.CompositionScaleY() : 1.0f;
         applyMatrix();
     });
 
@@ -700,6 +736,18 @@ bool VisualTreeWatcher::AttachFrameServerSwapChain(
                         curW = vidW;
                         curH = vidH;
                         applyMatrix();
+                        try {
+                            dispatcher.RunAsync(CoreDispatcherPriority::High, [weakPanel = fs->panel, vidW, vidH]() {
+                                if (auto p = weakPanel.get()) {
+                                    float sx = p.CompositionScaleX();
+                                    float sy = p.CompositionScaleY();
+                                    if (sx < 0.25f) sx = 1.0f;
+                                    if (sy < 0.25f) sy = 1.0f;
+                                    p.Width(static_cast<double>(vidW) / sx);
+                                    p.Height(static_cast<double>(vidH) / sy);
+                                }
+                            });
+                        } catch (...) {}
                         backSurf.Reset();
                         if (FAILED(fs->swapChain->GetBuffer(0, IID_PPV_ARGS(&backSurf)))) return;
                     }
@@ -1049,12 +1097,15 @@ void VisualTreeWatcher::InjectIntoPanel(const Image& targetImage)
             m_activeSourceMode = m_cfg.lock.sourceMode;
             m_activeFolderPath = m_cfg.lock.folderPath;
             m_activeStretch = m_cfg.lock.stretch;
+            m_activeTrimStart = m_cfg.lock.trimStartSec;
+            m_activeTrimEnd = m_cfg.lock.trimEndSec;
 
             m_playerVisuals.push_back(vb);
             m_dimLayers.push_back(dimOverlay);
             for (auto const& img : bgImages) m_bgImages.push_back(img);
 
             HookAppLifecycle(vb.Dispatcher());
+            ApplyLockScreenStudioLayout();
             UpdatePlaybackState(L"SceneInjected");
 
             wchar_t msg[256]{};
@@ -1231,6 +1282,8 @@ void VisualTreeWatcher::InjectIntoPanel(const Image& targetImage)
         m_activeSourceMode = m_cfg.lock.sourceMode;
         m_activeFolderPath = m_cfg.lock.folderPath;
         m_activeStretch = m_cfg.lock.stretch;
+        m_activeTrimStart = m_cfg.lock.trimStartSec;
+        m_activeTrimEnd = m_cfg.lock.trimEndSec;
 
         m_mediaPlayers.push_back(mp);
         m_playerVisuals.push_back(visualPlayer);
@@ -1238,6 +1291,7 @@ void VisualTreeWatcher::InjectIntoPanel(const Image& targetImage)
         for (auto const& img : bgImages) m_bgImages.push_back(img);
 
         HookAppLifecycle(visualPlayer.Dispatcher());
+        ApplyLockScreenStudioLayout();
 
         wchar_t msg[256]{};
         swprintf_s(msg, L"Pryslo lock layer injected at idx=%u (frameServer=%d, fpsCap=%d, dim=%.2f).",
@@ -1303,6 +1357,8 @@ void VisualTreeWatcher::RefreshSettingsIfChanged()
                 m_cfg.lock.sourceMode != m_activeSourceMode ||
                 m_cfg.lock.folderPath != m_activeFolderPath ||
                 m_cfg.lock.stretch != m_activeStretch ||
+                std::abs(m_cfg.lock.trimStartSec - m_activeTrimStart) > 0.05 ||
+                std::abs(m_cfg.lock.trimEndSec - m_activeTrimEnd) > 0.05 ||
                 (desiredMode != ActiveLockMode::Scene && _wcsicmp(m_cfg.lock.videoPath.c_str(), m_activeVideoPath.c_str()) != 0))
             {
                 needReinject = true;
@@ -1328,6 +1384,7 @@ void VisualTreeWatcher::RefreshSettingsIfChanged()
                     }
                 }
                 m_activeVideoPath = m_cfg.lock.videoPath;
+                ApplyLockScreenStudioLayout();
             }
         }
     }
@@ -1372,7 +1429,8 @@ void VisualTreeWatcher::RefreshSettingsIfChanged()
     }
 
     if (reloadSource) {
-        MediaSource src = CreateSourceFromSettings(m_cfg, &newVidTime);
+        bool advanceNow = (m_cfg.lock.sourceMode == L"folder" && m_cfg.lock.playlistOrder != L"fixed");
+        MediaSource src = CreateSourceFromSettings(m_cfg, &newVidTime, advanceNow);
         if (src) {
             for (auto& mp : m_mediaPlayers) {
                 if (mp) mp.Source(src);
@@ -1447,6 +1505,117 @@ void VisualTreeWatcher::UpdatePlaybackState(const wchar_t* reason)
         if (shouldPlay) mp.Play();
         else mp.Pause();
     }
+    if (m_studioOverlay) {
+        m_studioOverlay->SetPaused(!shouldPlay);
+    }
+}
+
+static void WalkLockStudioElements(
+    const DependencyObject& root,
+    bool hideNativeClock,
+    bool debloatWidgets)
+{
+    if (!root) return;
+    if (auto fe = root.try_as<FrameworkElement>()) {
+        std::wstring name(fe.Name().c_str());
+        if (!name.empty()) {
+            if (name == L"TimePanel" || name == L"TimeAndDatePanel") {
+                fe.Visibility(hideNativeClock ? Visibility::Collapsed : Visibility::Visible);
+            } else if (debloatWidgets &&
+                (name.find(L"Widget") != std::wstring::npos ||
+                 name.find(L"Spotlight") != std::wstring::npos ||
+                 name.find(L"Tips") != std::wstring::npos ||
+                 name.find(L"Creative") != std::wstring::npos ||
+                 name.find(L"ContentAboveLock") != std::wstring::npos ||
+                 name.find(L"Weather") != std::wstring::npos))
+            {
+                if (name.find(L"Pryslo") == std::wstring::npos) {
+                    fe.Visibility(Visibility::Collapsed);
+                }
+            }
+        }
+    }
+    int count = VisualTreeHelper::GetChildrenCount(root);
+    for (int i = 0; i < count; ++i) {
+        WalkLockStudioElements(VisualTreeHelper::GetChild(root, i), hideNativeClock, debloatWidgets);
+    }
+}
+
+void VisualTreeWatcher::ApplyLockScreenStudioLayout()
+{
+    try {
+        if (auto win = Window::Current()) {
+            if (auto content = win.Content()) {
+                bool hideClock = (m_cfg.lockExtra.clockStyle != L"default" && !m_cfg.lockExtra.clockStyle.empty());
+                WalkLockStudioElements(content, hideClock, m_cfg.lockExtra.debloatLockScreen);
+            }
+        }
+    } catch (...) {}
+
+    bool wantOverlay = m_cfg.lock.enabled &&
+        ((m_cfg.lockExtra.clockStyle != L"default" && !m_cfg.lockExtra.clockStyle.empty()) ||
+         m_cfg.lockExtra.lockNowPlaying ||
+         m_cfg.lockExtra.lockBatteryCapsule);
+
+    if (!wantOverlay) {
+        if (m_studioOverlay) {
+            m_studioOverlay->Shutdown();
+            m_studioOverlay.reset();
+        }
+        if (m_studioVisual) {
+            try {
+                if (auto parent = VisualTreeHelper::GetParent(m_studioVisual).try_as<Panel>()) {
+                    uint32_t idx = 0;
+                    if (parent.Children().IndexOf(m_studioVisual, idx)) {
+                        parent.Children().RemoveAt(idx);
+                    }
+                }
+            } catch (...) {}
+            m_studioVisual = nullptr;
+        }
+        return;
+    }
+
+    if (m_studioOverlay) {
+        m_studioOverlay->UpdateSettings(m_cfg.lockExtra);
+        return;
+    }
+
+    // Attach above the first active dim layer's parent panel
+    Panel hostPanel{ nullptr };
+    uint32_t insertAt = 0;
+    for (auto const& dim : m_dimLayers) {
+        if (!dim) continue;
+        if (auto p = VisualTreeHelper::GetParent(dim).try_as<Panel>()) {
+            if (p.Visibility() == Visibility::Visible && p.ActualWidth() >= 200.0 && p.ActualHeight() >= 200.0) {
+                hostPanel = p;
+                uint32_t dimIdx = 0;
+                insertAt = p.Children().IndexOf(dim, dimIdx) ? (dimIdx + 1) : p.Children().Size();
+                break;
+            }
+        }
+    }
+    if (!hostPanel) return;
+
+    try {
+        double pw = hostPanel.ActualWidth();
+        double ph = hostPanel.ActualHeight();
+        SwapChainPanel scp;
+        scp.Name(L"PrysloStudioOverlay");
+        scp.Width(pw);
+        scp.Height(ph);
+        scp.HorizontalAlignment(HorizontalAlignment::Stretch);
+        scp.VerticalAlignment(VerticalAlignment::Stretch);
+        scp.IsHitTestVisible(false);
+
+        auto overlay = std::make_unique<LockStudioOverlay>();
+        if (overlay->Initialize(scp, static_cast<uint32_t>(pw), static_cast<uint32_t>(ph), m_cfg.lockExtra)) {
+            if (insertAt > hostPanel.Children().Size()) insertAt = hostPanel.Children().Size();
+            hostPanel.Children().InsertAt(insertAt, scp);
+            m_studioVisual = scp;
+            m_studioOverlay = std::move(overlay);
+        }
+    } catch (...) {}
 }
 
 void VisualTreeWatcher::HookAppLifecycle(const CoreDispatcher& dispatcher)
@@ -1466,6 +1635,9 @@ void VisualTreeWatcher::HookAppLifecycle(const CoreDispatcher& dispatcher)
                     }
                     for (auto& mp : self->m_mediaPlayers) {
                         if (mp) mp.Pause();
+                    }
+                    if (self->m_studioOverlay) {
+                        self->m_studioOverlay->SetPaused(true);
                     }
                 }
                 SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));

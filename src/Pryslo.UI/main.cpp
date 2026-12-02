@@ -46,11 +46,13 @@ using namespace PrysloUi;
 
 namespace {
 
-constexpr UINT_PTR kTimerPreview = 1;
-constexpr UINT_PTR kTimerSave    = 2;
-constexpr UINT_PTR kTimerToast   = 3;
-constexpr UINT_PTR kTimerTrim    = 4;
-constexpr UINT     kMsgAsyncDone = WM_APP + 201;
+constexpr UINT_PTR kTimerPreview       = 1;
+constexpr UINT_PTR kTimerSave          = 2;
+constexpr UINT_PTR kTimerToast         = 3;
+constexpr UINT_PTR kTimerTrim          = 4;
+constexpr UINT_PTR kTimerStatusRefresh = 5;
+constexpr UINT     kMsgAsyncDone       = WM_APP + 201;
+constexpr UINT     kMsgApplyDone       = WM_APP + 204;
 
 enum class TabId { Wallpapers, Customize, Library, Monitors, Power, System, Logs };
 enum class FocusField { None, Search, LibFilter, PauseApps, TrimStart, TrimEnd };
@@ -187,6 +189,7 @@ public:
         if (!InitGraphics()) return false;
 
         m_state.Refresh(true);
+        SyncTrimFieldsFromConfig();
         m_thumbs.Init(m_hwnd, m_d2dCtx.Get());
         m_proxies.Init(m_hwnd);
         m_lockPreview.Init(m_d3dDev.Get(), m_dxgiMgr.Get(), m_d2dCtx.Get());
@@ -236,8 +239,7 @@ public:
             DWORD attrs = GetFileAttributesW(path.c_str());
             bool isDir = (attrs != INVALID_FILE_ATTRIBUTES) && (attrs & FILE_ATTRIBUTE_DIRECTORY);
             if (isDir || Pryslo::IsSupportedVideoExtension(path)) {
-                ShowToast(m_state.ApplyTarget(tgt, path));
-                SyncPreviews();
+                TriggerApplyTarget(tgt, path);
             } else {
                 ShowToast(L"Drop a video (.mp4, .mkv, .webm) or folder.");
             }
@@ -282,6 +284,46 @@ private:
         }
     }
 
+    void SyncTrimFieldsFromConfig()
+    {
+        const auto& s = (m_customTarget == 1) ? m_state.config.desktop : m_state.config.lock;
+        wchar_t b1[32]{}, b2[32]{};
+        swprintf_s(b1, L"%.1f", s.trimStartSec);
+        swprintf_s(b2, L"%.1f", s.trimEndSec);
+        m_trimStartStr = b1;
+        m_trimEndStr = b2;
+    }
+
+    void CommitPendingTextFocus()
+    {
+        if (m_focus == FocusField::TrimStart || m_focus == FocusField::TrimEnd) {
+            auto& s = (m_customTarget == 1) ? m_state.config.desktop : m_state.config.lock;
+            double newStart = std::max(0.0, _wtof(m_trimStartStr.c_str()));
+            double newEnd = std::max(0.0, _wtof(m_trimEndStr.c_str()));
+            if (std::abs(newStart - s.trimStartSec) > 0.01 || std::abs(newEnd - s.trimEndSec) > 0.01) {
+                s.trimStartSec = newStart;
+                s.trimEndSec = newEnd;
+                QueueSave(true);
+            }
+        } else if (m_focus == FocusField::PauseApps) {
+            QueueSave(true);
+        }
+    }
+
+    void TriggerApplyTarget(const std::wstring& target, const std::wstring& path, const std::wstring& keyOrMon = L"")
+    {
+        ShowToast(L"Applying wallpaper...");
+        HWND hwnd = m_hwnd;
+        std::thread([target, path, keyOrMon, hwnd]() {
+            CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            auto* out = new std::wstring(StudioState::ApplyTargetStatic(target, path, keyOrMon));
+            if (!PostMessageW(hwnd, kMsgApplyDone, 0, reinterpret_cast<LPARAM>(out))) {
+                delete out;
+            }
+            CoUninitialize();
+        }).detach();
+    }
+
     void UpdatePreviewPointer(float dx, float dy, bool leftDown)
     {
         bool hitLock = false;
@@ -290,9 +332,11 @@ private:
             if (dx >= pz.rect.left && dx <= pz.rect.right && dy >= pz.rect.top && dy <= pz.rect.bottom) {
                 float nx = (dx - pz.rect.left) / std::max(1.0f, pz.rect.right - pz.rect.left);
                 float ny = (dy - pz.rect.top) / std::max(1.0f, pz.rect.bottom - pz.rect.top);
-                bool sameAsLock = !pz.isLock && !pz.path.empty() &&
-                    (_wcsicmp(pz.path.c_str(), m_state.lockPreviewPath.c_str()) == 0);
-                if (pz.isLock || sameAsLock) {
+                bool sharedVideo = !pz.isLock && !pz.path.empty() && !Pryslo::IsSceneUri(pz.path) &&
+                    (_wcsicmp(pz.path.c_str(), m_state.lockPreviewPath.c_str()) == 0) &&
+                    (m_state.config.lock.stretch == m_state.config.desktop.stretch) &&
+                    (std::abs(m_state.config.lock.playbackSpeed - m_state.config.desktop.playbackSpeed) < 0.01);
+                if (pz.isLock || sharedVideo) {
                     m_lockPreview.SetPointer(nx, ny, true, leftDown);
                     hitLock = true;
                 } else {
@@ -314,14 +358,20 @@ private:
 
         std::wstring lockProxy = showLock ? m_proxies.GetOrQueue(m_state.lockPreviewPath) : L"";
         bool sameSrc = showLock && showDesk && !m_state.lockPreviewPath.empty() &&
-            (_wcsicmp(m_state.lockPreviewPath.c_str(), m_state.desktopPreviewPath.c_str()) == 0);
+            !Pryslo::IsSceneUri(m_state.lockPreviewPath) &&
+            (_wcsicmp(m_state.lockPreviewPath.c_str(), m_state.desktopPreviewPath.c_str()) == 0) &&
+            (m_state.config.lock.stretch == m_state.config.desktop.stretch) &&
+            (std::abs(m_state.config.lock.playbackSpeed - m_state.config.desktop.playbackSpeed) < 0.01);
         std::wstring deskProxy = (showDesk && !sameSrc) ? m_proxies.GetOrQueue(m_state.desktopPreviewPath) : L"";
 
         m_lockPreview.SetActive(showLock && !lockProxy.empty());
         m_deskPreview.SetActive(showDesk && !sameSrc && !deskProxy.empty());
 
         if (!lockProxy.empty()) m_lockPreview.SetSource(lockProxy, m_state.config.lock.stretch, m_state.config.lock.playbackSpeed);
-        if (!deskProxy.empty()) m_deskPreview.SetSource(deskProxy, m_state.config.desktop.stretch, m_state.config.desktop.playbackSpeed);
+        if (!deskProxy.empty()) {
+            const auto& dSurf = m_state.config.desktopExtra.syncWithLock ? m_state.config.lock : m_state.config.desktop;
+            m_deskPreview.SetSource(deskProxy, dSurf.stretch, dSurf.playbackSpeed);
+        }
 
         if ((showLock && !lockProxy.empty()) || (showDesk && !sameSrc && !deskProxy.empty())) {
             SetTimer(m_hwnd, kTimerPreview, 16, nullptr); // ~60 fps live preview
@@ -444,6 +494,33 @@ private:
             DestroyIcon(hIco);
         }
         return BindSwapChainTarget();
+    }
+
+    void ShutdownGraphics()
+    {
+        m_logoBmp.Reset();
+        m_ellipsisSign.Reset();
+        m_fTitle.Reset();
+        m_fSec.Reset();
+        m_fBody.Reset();
+        m_fSub.Reset();
+        m_fIcon.Reset();
+        m_fCap.Reset();
+        m_fMono.Reset();
+        m_fClock.Reset();
+        m_br.Reset();
+        m_targetBmp.Reset();
+        m_dwrite.Reset();
+        m_d2dCtx.Reset();
+        m_d2dDev.Reset();
+        m_d2dFactory.Reset();
+        m_dcompVisual.Reset();
+        m_dcompTarget.Reset();
+        m_dcomp.Reset();
+        m_swapChain.Reset();
+        m_dxgiMgr.Reset();
+        m_d3dCtx.Reset();
+        m_d3dDev.Reset();
     }
 
     bool BindSwapChainTarget()
@@ -619,8 +696,11 @@ private:
     void DrawSurfaceThumbnail(int previewId, D2D1_RECT_F r, const std::wstring& path, const std::wstring& stretch, double speed, double dimOpacity, bool isLock)
     {
         m_previewZones.push_back({ previewId, r, path, stretch, speed, isLock });
-        bool sameAsLock = !isLock && !path.empty() && (_wcsicmp(path.c_str(), m_state.lockPreviewPath.c_str()) == 0);
-        ID2D1Bitmap1* liveBmp = isLock ? m_lockPreview.Bitmap() : (sameAsLock ? m_lockPreview.Bitmap() : m_deskPreview.Bitmap());
+        bool sharedVideo = !isLock && !path.empty() && !Pryslo::IsSceneUri(path) &&
+            (_wcsicmp(path.c_str(), m_state.lockPreviewPath.c_str()) == 0) &&
+            (m_state.config.lock.stretch == stretch) &&
+            (std::abs(m_state.config.lock.playbackSpeed - speed) < 0.01);
+        ID2D1Bitmap1* liveBmp = isLock ? m_lockPreview.Bitmap() : (sharedVideo ? m_lockPreview.Bitmap() : m_deskPreview.Bitmap());
         ID2D1Bitmap1* bmp = liveBmp ? liveBmp : m_thumbs.Get(path);
 
         FillRR(r, 4.0f, C(0x09090C));
@@ -702,7 +782,7 @@ private:
         DrawTxt(spec.desc, m_fSub.Get(), { r.left + 44.0f, r.top + 29.0f, textRight, r.top + 48.0f }, C(0xFFFFFF, 0.56f * alpha));
 
         if (spec.drawRight && !spec.disabled) {
-            spec.drawRight({ r.right - 216.0f, r.top + 10.0f, r.right - 12.0f, r.top + 46.0f });
+            spec.drawRight({ r.right - std::max(216.0f, spec.rightReserve - 8.0f), r.top + 10.0f, r.right - 12.0f, r.top + 46.0f });
         }
         if (spec.drawBottom && !spec.disabled) {
             spec.drawBottom({ r.left + 46.0f, r.top + 52.0f, r.right - 14.0f, r.bottom - 8.0f });
@@ -888,6 +968,98 @@ private:
             rows.push_back({ L"\uE950", L"Widget CPU & RAM stats", L"Show processor & memory % inside HUD", cat, L"widget cpu ram stats", false, !ex.widgetEnabled,
                 [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.widgetShowStats, [this, &ex](bool on) { ex.widgetShowStats = on; QueueSave(true); }); }
             });
+            rows.push_back({ L"\uE75C", L"Taskbar appearance", L"24H2-safe transparent, blur, or acrylic taskbar", cat, L"taskbar transparent clear blur acrylic", false, false,
+                [this, &ex](D2D1_RECT_F rr) {
+                    int cur = 0;
+                    if (ex.taskbarStyle == L"clear") cur = 1;
+                    else if (ex.taskbarStyle == L"blur") cur = 2;
+                    else if (ex.taskbarStyle == L"acrylic") cur = 3;
+                    else if (ex.taskbarStyle == L"accent") cur = 4;
+                    DrawSeg(rr.right, rr.top + 5.0f, {{L"Default",0},{L"Clear",1},{L"Blur",2},{L"Acrylic",3},{L"Accent",4}}, cur, [this, &ex](int v) {
+                        static constexpr const wchar_t* kModes[] = { L"default", L"clear", L"blur", L"acrylic", L"accent" };
+                        ex.taskbarStyle = kModes[std::clamp(v, 0, 4)];
+                        QueueSave(true);
+                    });
+                }
+            });
+            rows.push_back({ L"\uE740", L"Dynamic taskbar on maximize", L"Auto-blur clear taskbar when a window maximizes", cat, L"taskbar dynamic maximize opaque", false, ex.taskbarStyle != L"clear",
+                [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.taskbarDynamicOpaque, [this, &ex](bool on) { ex.taskbarDynamicOpaque = on; QueueSave(true); }); }
+            });
+            rows.push_back({ L"\uE8A9", L"Clean-Desk icon auto-hide", L"Fade desktop icons after mouse inactivity", cat, L"clean desk hide icons zen", false, false,
+                [this, &ex](D2D1_RECT_F rr) {
+                    DrawSeg(rr.right, rr.top + 5.0f, {{L"Off",0},{L"10s",10},{L"30s",30},{L"60s",60}}, ex.cleanDeskIdleSec, [this, &ex](int v) {
+                        ex.cleanDeskIdleSec = v; QueueSave(true);
+                    });
+                }
+            });
+            rows.push_back({ L"\uE8D6", L"Now Playing media card", L"Frosted Spotify / YT Music card with album art", cat, L"spotify music now playing smtc media", false, false,
+                [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.nowPlayingWidget, [this, &ex](bool on) { ex.nowPlayingWidget = on; QueueSave(true); }); }
+            });
+            rows.push_back({ L"\uE916", L"Pomodoro focus timer", L"Minimal 25m focus / 5m break desktop pill", cat, L"pomodoro focus timer productivity", false, false,
+                [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.pomodoroEnabled, [this, &ex](bool on) { ex.pomodoroEnabled = on; QueueSave(true); }); }
+            });
+            rows.push_back({ L"\uE7F6", L"Ambient soundscape", L"Zero-disk procedural rain, brown noise, or wind", cat, L"ambient sound rain brown noise wind focus", false, false,
+                [this, &ex](D2D1_RECT_F rr) {
+                    int cur = 0;
+                    if (ex.ambientSound == L"rain") cur = 1;
+                    else if (ex.ambientSound == L"brown") cur = 2;
+                    else if (ex.ambientSound == L"wind") cur = 3;
+                    DrawSeg(rr.right, rr.top + 5.0f, {{L"Off",0},{L"Rain",1},{L"Brown",2},{L"Wind",3}}, cur, [this, &ex](int v) {
+                        static constexpr const wchar_t* kAmb[] = { L"none", L"rain", L"brown", L"wind" };
+                        ex.ambientSound = kAmb[std::clamp(v, 0, 3)];
+                        QueueSave(true);
+                    });
+                },
+                ex.ambientSound != L"none" ? std::function<void(D2D1_RECT_F)>([this, &ex](D2D1_RECT_F br) {
+                    wchar_t buf[16]{};
+                    swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(ex.ambientVolume * 100.0)));
+                    DrawSlider(br, static_cast<float>(ex.ambientVolume), buf, [this, &ex](float n) {
+                        ex.ambientVolume = n; QueueSave(false);
+                    });
+                }) : nullptr,
+                ex.ambientSound != L"none" ? 30.0f : 0.0f
+            });
+            rows.push_back({ L"\uE790", L"Chameleon accent sync", L"Tint widgets & taskbar from active wallpaper colors", cat, L"chameleon accent color material you", false, false,
+                [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.chameleonAccent, [this, &ex](bool on) { ex.chameleonAccent = on; QueueSave(true); }); }
+            });
+        } else {
+            auto& lx = m_state.config.lockExtra;
+            rows.push_back({ L"\uE823", L"Lock Screen clock style", L"Replace default clock with curated typography", cat, L"lock clock style minimal editorial dot flip hud", false, false,
+                [this, &lx](D2D1_RECT_F rr) {
+                    int cur = 0;
+                    if (lx.clockStyle == L"minimal") cur = 1;
+                    else if (lx.clockStyle == L"editorial") cur = 2;
+                    else if (lx.clockStyle == L"dotmatrix") cur = 3;
+                    else if (lx.clockStyle == L"flip") cur = 4;
+                    else if (lx.clockStyle == L"hud") cur = 5;
+                    DrawSeg(rr.right, rr.top + 5.0f, {{L"Default",0},{L"Minimal",1},{L"Serif",2},{L"Dots",3},{L"Flip",4},{L"HUD",5}}, cur, [this, &lx](int v) {
+                        static constexpr const wchar_t* kStyles[] = { L"default", L"minimal", L"editorial", L"dotmatrix", L"flip", L"hud" };
+                        lx.clockStyle = kStyles[std::clamp(v, 0, 5)];
+                        QueueSave(true);
+                    });
+                }
+            });
+            rows.push_back({ L"\uE8B0", L"Lock clock position", L"Vertical alignment on Lock Screen", cat, L"clock position top center bottom", false, lx.clockStyle == L"default",
+                [this, &lx](D2D1_RECT_F rr) {
+                    int cur = (lx.clockPosition == L"center") ? 1 : (lx.clockPosition == L"bottom" ? 2 : 0);
+                    DrawSeg(rr.right, rr.top + 5.0f, {{L"Top",0},{L"Center",1},{L"Bottom",2}}, cur, [this, &lx](int v) {
+                        lx.clockPosition = (v == 1) ? L"center" : (v == 2 ? L"bottom" : L"top");
+                        QueueSave(true);
+                    });
+                }
+            });
+            rows.push_back({ L"\uE916", L"24-hour clock & seconds", L"Display 24-hour format on custom clock", cat, L"24h clock format time", false, lx.clockStyle == L"default",
+                [this, &lx](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, lx.clock24h, [this, &lx](bool on) { lx.clock24h = on; QueueSave(true); }); }
+            });
+            rows.push_back({ L"\uE74D", L"Debloat Lock Screen", L"Hide Windows MSN weather, tips & promo cards", cat, L"debloat hide msn weather tips ads", false, false,
+                [this, &lx](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, lx.debloatLockScreen, [this, &lx](bool on) { lx.debloatLockScreen = on; QueueSave(true); }); }
+            });
+            rows.push_back({ L"\uE8D6", L"Lock Screen Now Playing", L"Show frosted music card with album art on lock", cat, L"lock now playing music spotify", false, false,
+                [this, &lx](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, lx.lockNowPlaying, [this, &lx](bool on) { lx.lockNowPlaying = on; QueueSave(true); }); }
+            });
+            rows.push_back({ L"\uE83F", L"Lock Screen battery capsule", L"Show charging & battery % pill on lock", cat, L"lock battery charging capsule", false, false,
+                [this, &lx](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, lx.lockBatteryCapsule, [this, &lx](bool on) { lx.lockBatteryCapsule = on; QueueSave(true); }); }
+            });
         }
         return rows;
     }
@@ -948,10 +1120,8 @@ private:
                 [this](D2D1_RECT_F rr) {
                     DrawButton({ rr.right - 196.0f, rr.top + 5.0f, rr.right - 138.0f, rr.top + 31.0f }, L"Start", false, false, [this]() {
                         if (Pryslo::LaunchSiblingDetached(Pryslo::kDesktopExeName)) {
-                            bool up = false;
-                            for (int i = 0; i < 10; ++i) { Sleep(100); if (FindWindowW(Pryslo::kDesktopMsgClass, nullptr)) { up = true; break; } }
-                            m_state.Refresh(false);
-                            ShowToast(up ? L"Desktop engine started." : L"Desktop engine failed to start.");
+                            ShowToast(L"Starting Desktop engine...");
+                            SetTimer(m_hwnd, kTimerStatusRefresh, 450, nullptr);
                         } else {
                             ShowToast(L"Failed to launch Pryslo.Desktop.exe.");
                         }
@@ -963,7 +1133,9 @@ private:
                     });
                     DrawButton({ rr.right - 58.0f, rr.top + 5.0f, rr.right, rr.top + 31.0f }, L"Stop", false, true, [this]() {
                         if (HWND h = FindWindowW(Pryslo::kDesktopMsgClass, nullptr)) PostMessageW(h, Pryslo::WM_PRYSLO_QUIT, 0, 0);
-                        Sleep(200); m_state.Refresh(false); ShowToast(L"Desktop engine stopped."); Invalidate();
+                        ShowToast(L"Stopping Desktop engine...");
+                        SetTimer(m_hwnd, kTimerStatusRefresh, 350, nullptr);
+                        Invalidate();
                     });
                 } },
             { L"\uE8A9", L"Desktop & Start Menu shortcuts", L"Add Pryslo Studio shortcuts for quick access", L"System", L"shortcut pin start menu", false, false,
@@ -1040,11 +1212,17 @@ private:
             D2D1_RECT_F nr{ compact ? 6.0f : 12.0f, ny, sideW - 8.0f, ny + 34.0f };
             TabId tid = t.id;
             int id = AddHit(nr, [this, tid]() {
+                CommitPendingTextFocus();
+                m_focus = FocusField::None;
                 m_searchQuery.clear();
                 m_tab = tid;
                 m_scrollY = 0.0f;
-                if (tid == TabId::Logs) m_state.RefreshLogs();
+                if (tid == TabId::Logs) {
+                    m_state.RefreshLogs();
+                    m_pendingScrollBottom = true;
+                }
                 if (tid == TabId::Library) m_state.RefreshLibrary();
+                if (tid == TabId::Customize) SyncTrimFieldsFromConfig();
                 SyncPreviews();
                 Invalidate();
             });
@@ -1121,11 +1299,9 @@ private:
             DrawTxt(pageTitle, m_fTitle.Get(), { cx, y, cx + cw - 200.0f, y + 36.0f }, C(0xFFFFFF, 0.94f));
             if (m_tab == TabId::Customize) {
                 DrawSeg(cx + cw, y + 5.0f, {{L"Lock Screen",0},{L"Desktop",1}}, m_customTarget, [this](int v) {
+                    CommitPendingTextFocus();
                     m_customTarget = v;
-                    auto& s = (v == 1) ? m_state.config.desktop : m_state.config.lock;
-                    wchar_t b1[32]{}, b2[32]{};
-                    swprintf_s(b1, L"%.1f", s.trimStartSec); swprintf_s(b2, L"%.1f", s.trimEndSec);
-                    m_trimStartStr = b1; m_trimEndStr = b2;
+                    SyncTrimFieldsFromConfig();
                     SyncPreviews();
                     Invalidate();
                 });
@@ -1147,6 +1323,13 @@ private:
         }
 
         m_maxScrollY = std::max(0.0f, (y - startY) - (view.bottom - view.top) + 24.0f);
+        if (m_pendingScrollBottom) {
+            m_pendingScrollBottom = false;
+            if (m_scrollY < m_maxScrollY) {
+                m_scrollY = m_maxScrollY;
+                Invalidate();
+            }
+        }
         m_scrollY = std::clamp(m_scrollY, 0.0f, m_maxScrollY);
         m_d2dCtx->PopAxisAlignedClip();
 
@@ -1212,10 +1395,8 @@ private:
             DrawTxt(L"Desktop wallpaper is enabled but the background engine is stopped.", m_fSub.Get(), { x + 44.0f, y + 27.0f, x + w - 130.0f, y + 46.0f }, C(0xFFFFFF, 0.6f));
             DrawButton({ x + w - 122.0f, y + 14.0f, x + w - 12.0f, y + 40.0f }, L"Start Engine", true, false, [this]() {
                 if (Pryslo::LaunchSiblingDetached(Pryslo::kDesktopExeName)) {
-                    bool up = false;
-                    for (int i = 0; i < 10; ++i) { Sleep(100); if (FindWindowW(Pryslo::kDesktopMsgClass, nullptr)) { up = true; break; } }
-                    m_state.Refresh(false);
-                    ShowToast(up ? L"Desktop engine started." : L"Desktop engine failed to start.");
+                    ShowToast(L"Starting Desktop engine...");
+                    SetTimer(m_hwnd, kTimerStatusRefresh, 450, nullptr);
                 } else {
                     ShowToast(L"Failed to launch Pryslo.Desktop.exe.");
                 }
@@ -1299,28 +1480,32 @@ private:
                     QueueSave(true);
                 });
             } else {
-                DrawButton({ cx + 14.0f, btnY, cx + 94.0f, btnY + 26.0f }, L"Video...", true, false, [this, tgt]() {
+                DrawButton({ cx + 14.0f, btnY, cx + 78.0f, btnY + 26.0f }, L"Video...", true, false, [this, tgt]() {
                     std::wstring p = StudioState::ShowOpenDialog(m_hwnd, false);
-                    if (!p.empty()) { ShowToast(m_state.ApplyTarget(tgt, p)); SyncPreviews(); Invalidate(); }
+                    if (!p.empty()) TriggerApplyTarget(tgt, p);
                 });
-                DrawButton({ cx + 100.0f, btnY, cx + 168.0f, btnY + 26.0f }, L"Folder...", false, false, [this, tgt]() {
+                DrawButton({ cx + 82.0f, btnY, cx + 144.0f, btnY + 26.0f }, L"Folder...", false, false, [this, tgt]() {
                     std::wstring p = StudioState::ShowOpenDialog(m_hwnd, true);
-                    if (!p.empty()) { ShowToast(m_state.ApplyTarget(tgt, p)); SyncPreviews(); Invalidate(); }
+                    if (!p.empty()) TriggerApplyTarget(tgt, p);
                 });
                 bool hasSrc = isLock ? !m_state.lockPreviewPath.empty() : !m_state.desktopPreviewPath.empty();
                 if (hasSrc) {
-                    DrawButton({ cx + 174.0f, btnY, cx + 226.0f, btnY + 26.0f }, L"Clear", false, true, [this, isLock]() {
+                    DrawButton({ cx + 148.0f, btnY, cx + 194.0f, btnY + 26.0f }, L"Clear", false, true, [this, isLock]() {
                         auto& sf = isLock ? m_state.config.lock : m_state.config.desktop;
                         sf.enabled = false; sf.videoPath.clear(); sf.folderPath.clear();
                         if (!isLock) m_state.config.desktopExtra.syncWithLock = false;
                         QueueSave(true);
+                        SyncTrimFieldsFromConfig();
                         ShowToast(isLock ? L"Cleared Lock Screen." : L"Cleared Desktop.");
                     });
                 }
             }
-            D2D1_RECT_F lnk{ cx + cw - 92.0f, btnY, cx + cw - 12.0f, btnY + 26.0f };
+            D2D1_RECT_F lnk{ cx + cw - 88.0f, btnY, cx + cw - 12.0f, btnY + 26.0f };
             AddHit(lnk, [this, idx]() {
-                m_tab = TabId::Customize; m_customTarget = idx; m_scrollY = 0.0f; SyncPreviews(); Invalidate();
+                CommitPendingTextFocus();
+                m_tab = TabId::Customize; m_customTarget = idx; m_scrollY = 0.0f;
+                SyncTrimFieldsFromConfig();
+                SyncPreviews(); Invalidate();
             });
             DrawTxt(L"Customize ->", m_fSub.Get(), lnk, C(0x5AB0FF), DWRITE_TEXT_ALIGNMENT_TRAILING);
         }
@@ -1331,11 +1516,11 @@ private:
                 [this](D2D1_RECT_F rr) {
                     DrawButton({ rr.right - 144.0f, rr.top + 5.0f, rr.right - 72.0f, rr.top + 31.0f }, L"Video...", true, false, [this]() {
                         std::wstring p = StudioState::ShowOpenDialog(m_hwnd, false);
-                        if (!p.empty()) { ShowToast(m_state.ApplyTarget(L"both", p)); SyncPreviews(); Invalidate(); }
+                        if (!p.empty()) TriggerApplyTarget(L"both", p);
                     });
                     DrawButton({ rr.right - 66.0f, rr.top + 5.0f, rr.right, rr.top + 31.0f }, L"Folder...", false, false, [this]() {
                         std::wstring p = StudioState::ShowOpenDialog(m_hwnd, true);
-                        if (!p.empty()) { ShowToast(m_state.ApplyTarget(L"both", p)); SyncPreviews(); Invalidate(); }
+                        if (!p.empty()) TriggerApplyTarget(L"both", p);
                     });
                 }, nullptr, 0.0f, 160.0f },
             { L"\uE895", L"Mirror Lock Screen", L"Sync Desktop with Lock Screen", L"", L"", false, false,
@@ -1360,6 +1545,30 @@ private:
                     });
                 } });
         }
+        quick.push_back({ L"\uE7B8", L"Setup Packs (.pryslo)", L"Export or import complete Lock + Desktop + Widget themes safely", L"", L"", false, false,
+            [this](D2D1_RECT_F rr) {
+                DrawButton({ rr.right - 168.0f, rr.top + 5.0f, rr.right - 86.0f, rr.top + 31.0f }, L"Export...", false, false, [this]() {
+                    std::wstring p = StudioState::ShowPackDialog(m_hwnd, true);
+                    if (!p.empty()) {
+                        std::wstring msg;
+                        Pryslo::ExportSetupPack(p.c_str(), &msg);
+                        ShowToast(msg);
+                    }
+                });
+                DrawButton({ rr.right - 80.0f, rr.top + 5.0f, rr.right, rr.top + 31.0f }, L"Import...", true, false, [this]() {
+                    std::wstring p = StudioState::ShowPackDialog(m_hwnd, false);
+                    if (!p.empty()) {
+                        std::wstring msg;
+                        if (Pryslo::ImportSetupPack(p.c_str(), &msg)) {
+                            m_state.Refresh(true);
+                            SyncTrimFieldsFromConfig();
+                            SyncPreviews();
+                        }
+                        ShowToast(msg);
+                        Invalidate();
+                    }
+                });
+            }, nullptr, 0.0f, 176.0f });
         y += DrawRowsGrid(x, y, w, quick);
 
         if (!m_state.library.empty()) {
@@ -1456,9 +1665,9 @@ private:
             std::wstring p = items[i].path;
             float by = cy + th + 30.0f;
             float bw = (cw - 26.0f) / 3.0f;
-            DrawButton({ cx + 8.0f, by, cx + 8.0f + bw, by + 24.0f }, L"Lock", false, false, [this, p]() { ShowToast(m_state.ApplyTarget(L"lock", p)); SyncPreviews(); Invalidate(); });
-            DrawButton({ cx + 13.0f + bw, by, cx + 13.0f + bw * 2.0f, by + 24.0f }, L"Desktop", false, false, [this, p]() { ShowToast(m_state.ApplyTarget(L"desktop", p)); SyncPreviews(); Invalidate(); });
-            DrawButton({ cx + 18.0f + bw * 2.0f, by, cx + cw - 8.0f, by + 24.0f }, L"Both", true, false, [this, p]() { ShowToast(m_state.ApplyTarget(L"both", p)); SyncPreviews(); Invalidate(); });
+            DrawButton({ cx + 8.0f, by, cx + 8.0f + bw, by + 24.0f }, L"Lock", false, false, [this, p]() { TriggerApplyTarget(L"lock", p); });
+            DrawButton({ cx + 13.0f + bw, by, cx + 13.0f + bw * 2.0f, by + 24.0f }, L"Desktop", false, false, [this, p]() { TriggerApplyTarget(L"desktop", p); });
+            DrawButton({ cx + 18.0f + bw * 2.0f, by, cx + cw - 8.0f, by + 24.0f }, L"Both", true, false, [this, p]() { TriggerApplyTarget(L"both", p); });
         }
         int totalRows = static_cast<int>((items.size() + cols - 1) / cols);
         return y + totalRows * (ch + gap);
@@ -1469,7 +1678,7 @@ private:
         DrawTextBox({ x, y, x + 240.0f, y + 30.0f }, m_libFilter, L"Filter scenes & videos...", FocusField::LibFilter, true);
         DrawButton({ x + w - 124.0f, y, x + w, y + 30.0f }, L"Import Video...", true, false, [this]() {
             std::wstring p = StudioState::ShowOpenDialog(m_hwnd, false);
-            if (!p.empty()) { ShowToast(m_state.ApplyTarget(L"both", p)); SyncPreviews(); Invalidate(); }
+            if (!p.empty()) TriggerApplyTarget(L"both", p);
         });
         return RenderLibraryGrid(x, y + 40.0f, w, 0);
     }
@@ -1507,7 +1716,7 @@ private:
             std::wstring dev = m.device;
             DrawButton({ x + w - 202.0f, y + 24.0f, x + w - 98.0f, y + 52.0f }, L"Assign Video...", true, false, [this, dev]() {
                 std::wstring p = StudioState::ShowOpenDialog(m_hwnd, false);
-                if (!p.empty()) { ShowToast(m_state.ApplyTarget(L"monitor", p, dev)); Invalidate(); }
+                if (!p.empty()) TriggerApplyTarget(L"monitor", p, dev);
             });
             DrawButton({ x + w - 92.0f, y + 24.0f, x + w - 12.0f, y + 52.0f }, L"Use Shared", false, false, [this, dev]() {
                 m_state.config.desktopExtra.monitorVideos.erase(dev); QueueSave(true); ShowToast(L"Reset display to shared.");
@@ -1535,7 +1744,7 @@ private:
             std::wstring vdid = vd.id;
             DrawButton({ x + w - 202.0f, y + 24.0f, x + w - 98.0f, y + 52.0f }, L"Assign Video...", true, false, [this, vdid]() {
                 std::wstring p = StudioState::ShowOpenDialog(m_hwnd, false);
-                if (!p.empty()) { ShowToast(m_state.ApplyTarget(L"vdesktop", p, vdid)); Invalidate(); }
+                if (!p.empty()) TriggerApplyTarget(L"vdesktop", p, vdid);
             });
             DrawButton({ x + w - 92.0f, y + 24.0f, x + w - 12.0f, y + 52.0f }, L"Use Shared", false, false, [this, vdid]() {
                 m_state.config.desktopExtra.virtualDesktopVideos.erase(vdid); QueueSave(true); ShowToast(L"Reset Virtual Desktop.");
@@ -1593,15 +1802,34 @@ private:
             }
         });
         DrawButton({ x + w - 66.0f, y, x + w, y + 26.0f }, L"Refresh", false, false, [this]() {
-            m_state.RefreshLogs(); ShowToast(L"Logs refreshed."); Invalidate();
+            m_state.RefreshLogs(); m_pendingScrollBottom = true; ShowToast(L"Logs refreshed."); Invalidate();
         });
         y += 38.0f;
-        D2D1_RECT_F lr{ x, y, x + w, y + 430.0f };
+        float textW = std::max(120.0f, w - 24.0f);
+        float logH = 430.0f;
+        ComPtr<IDWriteTextLayout> logLayout;
+        if (m_dwrite && m_fMono && !txt.empty()) {
+            m_fMono->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            if (SUCCEEDED(m_dwrite->CreateTextLayout(txt.c_str(), static_cast<UINT32>(txt.size()),
+                m_fMono.Get(), textW, 100000.0f, &logLayout)))
+            {
+                DWRITE_TEXT_METRICS tm{};
+                if (SUCCEEDED(logLayout->GetMetrics(&tm))) {
+                    logH = std::max(430.0f, tm.height + 24.0f);
+                }
+            }
+        }
+        D2D1_RECT_F lr{ x, y, x + w, y + logH };
         FillRR(lr, 6.0f, C(0x0A0A0C, 0.65f));
         StrokeRR(lr, 6.0f, C(0xFFFFFF, 0.072f));
-        DrawTxt(txt, m_fMono.Get(), { lr.left + 12.0f, lr.top + 10.0f, lr.right - 12.0f, lr.bottom - 10.0f },
-            C(0xFFFFFF, 0.82f), DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
-        return y + 436.0f;
+        if (logLayout) {
+            m_br->SetColor(C(0xFFFFFF, 0.82f));
+            m_d2dCtx->DrawTextLayout({ lr.left + 12.0f, lr.top + 10.0f }, logLayout.Get(), m_br.Get());
+        } else {
+            DrawTxt(txt, m_fMono.Get(), { lr.left + 12.0f, lr.top + 10.0f, lr.right - 12.0f, lr.bottom - 10.0f },
+                C(0xFFFFFF, 0.82f), DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
+        }
+        return y + logH + 12.0f;
     }
 
     static LRESULT CALLBACK WndProcStatic(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -1666,12 +1894,24 @@ private:
         case WM_ACTIVATE:
             m_winActive = (LOWORD(wParam) != WA_INACTIVE);
             SyncPreviews();
+            if (!m_winActive) TrimMemory(true);
             Invalidate();
             return 0;
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
-            mmi->ptMinTrackSize.x = 860;
-            mmi->ptMinTrackSize.y = 580;
+            UINT dpi = m_hwnd ? GetDpiForWindow(m_hwnd) : 96;
+            mmi->ptMinTrackSize.x = MulDiv(860, static_cast<int>(dpi), 96);
+            mmi->ptMinTrackSize.y = MulDiv(580, static_cast<int>(dpi), 96);
+            return 0;
+        }
+        case WM_DPICHANGED: {
+            m_dpi = static_cast<float>(HIWORD(wParam));
+            if (m_d2dCtx) m_d2dCtx->SetDpi(m_dpi, m_dpi);
+            if (auto* rc = reinterpret_cast<const RECT*>(lParam)) {
+                SetWindowPos(hwnd, nullptr, rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top,
+                    SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            Invalidate();
             return 0;
         }
         case WM_MOUSEMOVE: {
@@ -1699,27 +1939,38 @@ private:
             float dx = GET_X_LPARAM(lParam) * 96.0f / m_dpi;
             float dy = GET_Y_LPARAM(lParam) * 96.0f / m_dpi;
             UpdatePreviewPointer(dx, dy, true);
-            bool hitText = false;
             for (int i = static_cast<int>(m_hits.size()) - 1; i >= 0; --i) {
                 auto const& h = m_hits[i];
                 if (dx >= h.rect.left && dx <= h.rect.right && dy >= h.rect.top && dy <= h.rect.bottom) {
                     if (h.isSlider && h.onDrag) {
-                        m_dragHitId = h.id;
+                        int dragId = h.id;
+                        auto dragFn = h.onDrag;
+                        m_dragHitId = dragId;
                         SetCapture(hwnd);
-                        h.onDrag(dx);
+                        dragFn(dx);
                         Invalidate();
                         return 0;
                     }
                     if (h.onClick) {
-                        hitText = h.isText;
-                        h.onClick();
+                        // Copy callback before invoking so modal dialogs (Render -> m_hits.clear()) cannot UAF it
+                        auto clickFn = h.onClick;
+                        bool hitText = h.isText;
+                        if (!hitText && m_focus != FocusField::None) {
+                            CommitPendingTextFocus();
+                            m_focus = FocusField::None;
+                        }
+                        clickFn();
                         if (!hitText) m_focus = FocusField::None;
                         Invalidate();
                         return 0;
                     }
                 }
             }
-            if (m_focus != FocusField::None) { m_focus = FocusField::None; Invalidate(); }
+            if (m_focus != FocusField::None) {
+                CommitPendingTextFocus();
+                m_focus = FocusField::None;
+                Invalidate();
+            }
             return 0;
         }
         case WM_LBUTTONUP: {
@@ -1738,6 +1989,24 @@ private:
             Invalidate();
             return 0;
         }
+        case WM_KEYDOWN: {
+            if (m_focus != FocusField::None && wParam == VK_DELETE) {
+                std::wstring* targetStr = nullptr;
+                if (m_focus == FocusField::Search) targetStr = &m_searchQuery;
+                else if (m_focus == FocusField::LibFilter) targetStr = &m_libFilter;
+                else if (m_focus == FocusField::PauseApps) targetStr = &m_state.config.desktopExtra.pauseApps;
+                else if (m_focus == FocusField::TrimStart) targetStr = &m_trimStartStr;
+                else if (m_focus == FocusField::TrimEnd) targetStr = &m_trimEndStr;
+                if (targetStr && !targetStr->empty()) {
+                    targetStr->clear();
+                    if (m_focus == FocusField::PauseApps) QueueSave(false);
+                    if (m_focus == FocusField::Search) SyncPreviews();
+                    Invalidate();
+                }
+                return 0;
+            }
+            break;
+        }
         case WM_CHAR: {
             if (m_focus == FocusField::None) return 0;
             wchar_t ch = static_cast<wchar_t>(wParam);
@@ -1749,19 +2018,27 @@ private:
             else if (m_focus == FocusField::TrimEnd) targetStr = &m_trimEndStr;
             if (!targetStr) return 0;
 
-            if (ch == L'\b') {
+            if (ch == 22 /* Ctrl+V paste */) {
+                if (OpenClipboard(hwnd)) {
+                    if (HANDLE hd = GetClipboardData(CF_UNICODETEXT)) {
+                        if (const wchar_t* pTxt = static_cast<const wchar_t*>(GlobalLock(hd))) {
+                            for (const wchar_t* q = pTxt; *q; ++q) {
+                                if (*q >= 32) targetStr->push_back(*q);
+                            }
+                            GlobalUnlock(hd);
+                        }
+                    }
+                    CloseClipboard();
+                }
+            } else if (ch == 1 /* Ctrl+A -> clear quick */) {
+                targetStr->clear();
+            } else if (ch == L'\b') {
                 if (!targetStr->empty()) targetStr->pop_back();
             } else if (ch == L'\r') {
-                if (m_focus == FocusField::TrimStart || m_focus == FocusField::TrimEnd) {
-                    auto& s = (m_customTarget == 1) ? m_state.config.desktop : m_state.config.lock;
-                    s.trimStartSec = std::max(0.0, _wtof(m_trimStartStr.c_str()));
-                    s.trimEndSec = std::max(0.0, _wtof(m_trimEndStr.c_str()));
-                    QueueSave(true);
-                } else if (m_focus == FocusField::PauseApps) {
-                    QueueSave(true);
-                }
+                CommitPendingTextFocus();
                 m_focus = FocusField::None;
             } else if (ch == 27) {
+                CommitPendingTextFocus();
                 m_focus = FocusField::None;
             } else if (ch >= 32) {
                 targetStr->push_back(ch);
@@ -1773,6 +2050,9 @@ private:
         }
         case WM_TIMER:
             if (wParam == kTimerPreview) {
+                if (!m_winActive || IsIconic(hwnd) || (m_tab != TabId::Wallpapers && m_tab != TabId::Customize)) {
+                    return 0;
+                }
                 bool dirty = m_lockPreview.Tick();
                 dirty = m_deskPreview.Tick() || dirty;
                 if (dirty) Invalidate();
@@ -1789,6 +2069,11 @@ private:
                 KillTimer(hwnd, kTimerTrim);
                 m_didWarmupTrim = true;
                 TrimMemory(true);
+            } else if (wParam == kTimerStatusRefresh) {
+                KillTimer(hwnd, kTimerStatusRefresh);
+                m_state.Refresh(false);
+                ShowToast(m_state.desktopPid ? L"Desktop engine running." : L"Desktop engine stopped.");
+                Invalidate();
             }
             return 0;
         case ThumbnailCache::kMsgThumbReady:
@@ -1808,17 +2093,31 @@ private:
             Invalidate();
             return 0;
         }
+        case kMsgApplyDone: {
+            auto* outMsg = reinterpret_cast<std::wstring*>(lParam);
+            m_state.Refresh(true);
+            SyncTrimFieldsFromConfig();
+            SyncPreviews();
+            if (outMsg) {
+                if (!outMsg->empty()) ShowToast(*outMsg);
+                delete outMsg;
+            }
+            Invalidate();
+            return 0;
+        }
         case WM_DESTROY:
             KillTimer(hwnd, kTimerPreview);
             KillTimer(hwnd, kTimerSave);
             KillTimer(hwnd, kTimerToast);
             KillTimer(hwnd, kTimerTrim);
+            KillTimer(hwnd, kTimerStatusRefresh);
             RevokeDragDrop(hwnd);
             m_dropTarget.Reset();
             m_lockPreview.Shutdown();
             m_deskPreview.Shutdown();
             m_proxies.Shutdown();
             m_thumbs.Shutdown();
+            ShutdownGraphics();
             PostQuitMessage(0);
             return 0;
         }
@@ -1869,6 +2168,7 @@ private:
 
     bool m_toastVisible = false;
     bool m_didWarmupTrim = false;
+    bool m_pendingScrollBottom = false;
     std::wstring m_toastText;
     bool m_dragActive = false;
     int m_dragZone = 1;

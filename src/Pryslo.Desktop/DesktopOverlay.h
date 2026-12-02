@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../common/SmtcHelper.h"
+
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -14,6 +16,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 namespace Pryslo {
@@ -203,36 +206,46 @@ private:
     std::array<float, kBands> m_bands{};
 };
 
-// Native Direct2D DeviceContext + DirectWrite overlay renderer (cached device & brushes, zero per-frame allocations)
+// Native Direct2D DeviceContext + DirectWrite overlay renderer (lazy surfaces, cached brushes, zero per-frame allocations)
 class DesktopOverlayRenderer {
 public:
-    static constexpr int kHudW = 244;
-    static constexpr int kHudH = 98;
-    static constexpr int kVisW = 680;
-    static constexpr int kVisH = 88;
+    static constexpr int kHudW   = 252;
+    static constexpr int kHudH   = 104;
+    static constexpr int kMediaW = 318;
+    static constexpr int kMediaH = 74;
+    static constexpr int kPomoW  = 236;
+    static constexpr int kPomoH  = 64;
+    static constexpr int kVisW   = 680;
+    static constexpr int kVisH   = 88;
 
     ~DesktopOverlayRenderer() { Shutdown(); }
 
-    bool Initialize(ID3D11Device* d3dDevice, IDCompositionDevice* dcomp, IDCompositionVisual* rootVisual, int monW, int monH)
+    bool Initialize(ID3D11Device* d3dDevice, IDCompositionDevice* dcomp, IDCompositionVisual* rootVisual,
+                    int anchorX, int anchorY, int anchorW, int anchorH, float dpiScale = 1.0f)
     {
         if (!d3dDevice || !dcomp || !rootVisual) return false;
         m_dcomp = dcomp;
-        m_monW = monW;
-        m_monH = monH;
+        m_monW = std::max(1, anchorW);
+        m_monH = std::max(1, anchorH);
+        m_dpiScale = std::clamp(dpiScale, 1.0f, 4.0f);
 
-        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, IID_PPV_ARGS(&m_d2dFactory)))) {
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, IID_PPV_ARGS(&m_d2dFactory)))) {
             return false;
         }
         Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDev;
         if (FAILED(d3dDevice->QueryInterface(IID_PPV_ARGS(&dxgiDev)))) return false;
         if (FAILED(m_d2dFactory->CreateDevice(dxgiDev.Get(), &m_d2dDevice))) return false;
         if (FAILED(m_d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &m_d2dCtx))) return false;
+        m_d2dCtx->SetDpi(96.0f * m_dpiScale, 96.0f * m_dpiScale);
 
-        m_d2dCtx->CreateSolidColorBrush(D2D1::ColorF(0.07f, 0.07f, 0.09f, 0.62f), &m_brBg);
-        m_d2dCtx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f), &m_brBorder);
-        m_d2dCtx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.94f), &m_brFg);
+        m_d2dCtx->CreateSolidColorBrush(D2D1::ColorF(0.06f, 0.07f, 0.10f, 0.68f), &m_brBg);
+        m_d2dCtx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.16f), &m_brBorder);
+        m_d2dCtx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.30f), &m_brSpecular);
+        m_d2dCtx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.09f), &m_brTrackBg);
+        m_d2dCtx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.95f), &m_brFg);
         m_d2dCtx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.66f), &m_brFgDim);
         m_d2dCtx->CreateSolidColorBrush(D2D1::ColorF(0.04f, 0.52f, 1.0f, 0.95f), &m_brAccent);
+        m_d2dCtx->CreateSolidColorBrush(D2D1::ColorF(0.04f, 0.52f, 1.0f, 0.95f), &m_brMediaAccent);
         m_d2dCtx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, m_visOpacity), &m_brBar);
 
         if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
@@ -247,62 +260,139 @@ public:
             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0f, L"en-US", &m_fmtSub);
         m_dwrite->CreateTextFormat(L"Segoe UI Variable Text", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.5f, L"en-US", &m_fmtStats);
+        m_dwrite->CreateTextFormat(L"Segoe UI Variable Text", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.5f, L"en-US", &m_fmtTitle);
+        m_dwrite->CreateTextFormat(L"Segoe UI Variable Display", nullptr, DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 22.0f, L"en-US", &m_fmtPomo);
+
+        for (auto* fmt : { m_fmtTitle.Get(), m_fmtSub.Get() }) {
+            if (fmt) {
+                fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                DWRITE_TRIMMING trim{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+                Microsoft::WRL::ComPtr<IDWriteInlineObject> ell;
+                if (SUCCEEDED(m_dwrite->CreateEllipsisTrimmingSign(fmt, &ell))) {
+                    fmt->SetTrimming(&trim, ell.Get());
+                }
+            }
+        }
 
         if (FAILED(dcomp->CreateVisual(&m_hudVisual))) return false;
+        if (FAILED(dcomp->CreateVisual(&m_mediaVisual))) return false;
+        if (FAILED(dcomp->CreateVisual(&m_pomoVisual))) return false;
         if (FAILED(dcomp->CreateVisual(&m_visVisual))) return false;
 
-        m_hudVisual->SetOffsetX(static_cast<float>(std::max(16, monW - kHudW - 28)));
-        m_hudVisual->SetOffsetY(28.0f);
-        m_visVisual->SetOffsetX(static_cast<float>(std::max(0, (monW - kVisW) / 2)));
-        m_visVisual->SetOffsetY(static_cast<float>(std::max(0, monH - kVisH - 72)));
+        int hudPxW   = static_cast<int>(std::lround(kHudW * m_dpiScale));
+        int mediaPxH = static_cast<int>(std::lround(kMediaH * m_dpiScale));
+        int visPxW   = static_cast<int>(std::lround(kVisW * m_dpiScale));
+        int visPxH   = static_cast<int>(std::lround(kVisH * m_dpiScale));
+        float marginPx = 28.0f * m_dpiScale;
+        float bottomMarginPx = 68.0f * m_dpiScale;
+
+        m_hudVisual->SetOffsetX(static_cast<float>(anchorX) + std::max(16.0f, static_cast<float>(m_monW - hudPxW) - marginPx));
+        m_hudVisual->SetOffsetY(static_cast<float>(anchorY) + marginPx);
+
+        m_pomoVisual->SetOffsetX(static_cast<float>(anchorX) + marginPx);
+        m_pomoVisual->SetOffsetY(static_cast<float>(anchorY) + marginPx);
+
+        m_mediaVisual->SetOffsetX(static_cast<float>(anchorX) + marginPx);
+        m_mediaVisual->SetOffsetY(static_cast<float>(anchorY) + std::max(16.0f, static_cast<float>(m_monH - mediaPxH) - bottomMarginPx));
+
+        m_visVisual->SetOffsetX(static_cast<float>(anchorX) + std::max(0.0f, static_cast<float>(m_monW - visPxW) * 0.5f));
+        m_visVisual->SetOffsetY(static_cast<float>(anchorY) + std::max(0.0f, static_cast<float>(m_monH - visPxH) - bottomMarginPx));
 
         rootVisual->AddVisual(m_visVisual.Get(), FALSE, nullptr);
+        rootVisual->AddVisual(m_mediaVisual.Get(), FALSE, nullptr);
+        rootVisual->AddVisual(m_pomoVisual.Get(), FALSE, nullptr);
         rootVisual->AddVisual(m_hudVisual.Get(), FALSE, nullptr);
         return true;
     }
 
-    void Configure(bool widgetEnabled, bool showClock, bool showStats, bool visEnabled, double visOpacity)
+    void SetAccentColor(COLORREF rgb)
     {
-        bool changed = (m_widgetEnabled != widgetEnabled) || (m_visEnabled != visEnabled);
+        if (rgb == m_accentRgb) return;
+        m_accentRgb = rgb;
+        float r = GetRValue(rgb) / 255.0f;
+        float g = GetGValue(rgb) / 255.0f;
+        float b = GetBValue(rgb) / 255.0f;
+        if (m_brAccent) m_brAccent->SetColor(D2D1::ColorF(r, g, b, 0.96f));
+        if (m_chameleonActive && m_brBar) m_brBar->SetColor(D2D1::ColorF(r, g, b, m_visOpacity));
+        m_lastHudTick = 0;
+    }
+
+    void Configure(
+        bool widgetEnabled,
+        bool showClock,
+        bool showStats,
+        bool visEnabled,
+        double visOpacity,
+        bool nowPlayingEnabled = false,
+        bool pomodoroEnabled = false,
+        int pomoWorkMin = 25,
+        int pomoBreakMin = 5,
+        const std::wstring& ambientName = L"none",
+        bool chameleon = false)
+    {
+        bool changed = (m_widgetEnabled != widgetEnabled) || (m_visEnabled != visEnabled) ||
+                       (m_showClock != showClock) || (m_showStats != showStats) ||
+                       (m_nowPlayingEnabled != nowPlayingEnabled) || (m_pomodoroEnabled != pomodoroEnabled) ||
+                       (m_ambientName != ambientName) || (m_chameleonActive != chameleon);
         m_widgetEnabled = widgetEnabled;
         m_showClock = showClock;
         m_showStats = showStats;
         m_visEnabled = visEnabled;
+        m_nowPlayingEnabled = nowPlayingEnabled;
+        m_pomodoroEnabled = pomodoroEnabled;
+        m_pomoWorkSec = std::clamp(pomoWorkMin, 1, 120) * 60;
+        m_pomoBreakSec = std::clamp(pomoBreakMin, 1, 60) * 60;
+        if (m_pomoRemainingSec <= 0) {
+            m_pomoRemainingSec = m_pomoWorkSec;
+        }
+        m_ambientName = ambientName;
+        m_chameleonActive = chameleon;
+
         float nextOp = static_cast<float>(std::clamp(visOpacity, 0.1, 1.0));
-        if (std::abs(nextOp - m_visOpacity) > 0.005f) {
+        if (std::abs(nextOp - m_visOpacity) > 0.005f || changed) {
             m_visOpacity = nextOp;
-            if (m_brBar) m_brBar->SetOpacity(m_visOpacity);
+            if (m_brBar) {
+                if (m_chameleonActive) {
+                    m_brBar->SetColor(D2D1::ColorF(GetRValue(m_accentRgb) / 255.0f, GetGValue(m_accentRgb) / 255.0f, GetBValue(m_accentRgb) / 255.0f, m_visOpacity));
+                } else {
+                    m_brBar->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, m_visOpacity));
+                }
+            }
         }
 
         if (!m_dcomp) return;
-        if (m_widgetEnabled && !m_hudSurface) {
-            m_dcomp->CreateSurface(kHudW, kHudH, DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_ALPHA_MODE_PREMULTIPLIED, &m_hudSurface);
-            m_hudVisual->SetContent(m_hudSurface.Get());
-        } else if (!m_widgetEnabled && m_hudSurface) {
-            m_hudVisual->SetContent(nullptr);
-            m_hudSurface.Reset();
+        EnsureSurface(m_widgetEnabled && (m_showClock || m_showStats), kHudW, kHudH, m_hudSurface, m_hudVisual);
+        EnsureSurface(m_visEnabled, kVisW, kVisH, m_visSurface, m_visVisual);
+        EnsureSurface(m_pomodoroEnabled, kPomoW, kPomoH, m_pomoSurface, m_pomoVisual);
+        if (!m_nowPlayingEnabled && m_mediaSurface) {
+            m_mediaVisual->SetContent(nullptr);
+            m_mediaSurface.Reset();
+            m_artBmp.Reset();
+            m_cachedArtGen = 0;
         }
 
-        if (m_visEnabled && !m_visSurface) {
-            m_dcomp->CreateSurface(kVisW, kVisH, DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_ALPHA_MODE_PREMULTIPLIED, &m_visSurface);
-            m_visVisual->SetContent(m_visSurface.Get());
-        } else if (!m_visEnabled && m_visSurface) {
-            m_visVisual->SetContent(nullptr);
-            m_visSurface.Reset();
-        }
-
+        m_smtc.SetEnabled(m_nowPlayingEnabled);
         m_spectrum.SetActive(m_visEnabled);
         if (changed) {
             m_lastHudTick = 0;
+            m_lastPomoTick = 0;
+            m_lastMediaTick = 0;
             m_dcomp->Commit();
         }
+    }
+
+    void TogglePomodoro()
+    {
+        m_pomoPaused = !m_pomoPaused;
+        m_lastPomoTick = 0;
     }
 
     void Tick(bool paused)
     {
         m_spectrum.SetActive(m_visEnabled && !paused);
+        m_smtc.SetEnabled(m_nowPlayingEnabled && !paused);
         if (paused) return;
 
         bool needCommit = false;
@@ -313,10 +403,43 @@ public:
             DrawHud();
             needCommit = true;
         }
+
+        if (m_pomodoroEnabled && m_pomoSurface && (now - m_lastPomoTick >= 1000)) {
+            if (m_lastPomoTick != 0 && !m_pomoPaused) {
+                --m_pomoRemainingSec;
+                if (m_pomoRemainingSec <= 0) {
+                    m_pomoIsBreak = !m_pomoIsBreak;
+                    m_pomoRemainingSec = m_pomoIsBreak ? m_pomoBreakSec : m_pomoWorkSec;
+                }
+            }
+            m_lastPomoTick = now;
+            DrawPomodoro();
+            needCommit = true;
+        }
+
+        if (m_nowPlayingEnabled && (now - m_lastMediaTick >= 500)) {
+            m_lastMediaTick = now;
+            NowPlayingInfo info = m_smtc.Snapshot();
+            if (info.active) {
+                if (!m_mediaSurface) {
+                    EnsureSurface(true, kMediaW, kMediaH, m_mediaSurface, m_mediaVisual);
+                }
+                if (m_mediaSurface) {
+                    DrawMedia(info);
+                    needCommit = true;
+                }
+            } else if (m_mediaSurface) {
+                m_mediaVisual->SetContent(nullptr);
+                m_mediaSurface.Reset();
+                needCommit = true;
+            }
+        }
+
         if (m_visEnabled && m_visSurface) {
             DrawVisualizer();
             needCommit = true;
         }
+
         if (needCommit && m_dcomp) {
             m_dcomp->Commit();
         }
@@ -325,19 +448,30 @@ public:
     void Shutdown()
     {
         m_spectrum.Shutdown();
+        m_smtc.Shutdown();
+        m_artBmp.Reset();
         m_hudSurface.Reset();
+        m_mediaSurface.Reset();
+        m_pomoSurface.Reset();
         m_visSurface.Reset();
         m_hudVisual.Reset();
+        m_mediaVisual.Reset();
+        m_pomoVisual.Reset();
         m_visVisual.Reset();
         m_brBg.Reset();
         m_brBorder.Reset();
+        m_brSpecular.Reset();
+        m_brTrackBg.Reset();
         m_brFg.Reset();
         m_brFgDim.Reset();
         m_brAccent.Reset();
+        m_brMediaAccent.Reset();
         m_brBar.Reset();
         m_fmtClock.Reset();
         m_fmtSub.Reset();
         m_fmtStats.Reset();
+        m_fmtTitle.Reset();
+        m_fmtPomo.Reset();
         m_dwrite.Reset();
         m_d2dCtx.Reset();
         m_d2dDevice.Reset();
@@ -346,6 +480,33 @@ public:
     }
 
 private:
+    void EnsureSurface(
+        bool want,
+        int dipW,
+        int dipH,
+        Microsoft::WRL::ComPtr<IDCompositionSurface>& surf,
+        Microsoft::WRL::ComPtr<IDCompositionVisual>& vis)
+    {
+        if (want && !surf && vis && m_dcomp) {
+            UINT pxW = static_cast<UINT>(std::max(1L, std::lround(dipW * m_dpiScale)));
+            UINT pxH = static_cast<UINT>(std::max(1L, std::lround(dipH * m_dpiScale)));
+            m_dcomp->CreateSurface(pxW, pxH, DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_ALPHA_MODE_PREMULTIPLIED, &surf);
+            vis->SetContent(surf.Get());
+        } else if (!want && surf) {
+            if (vis) vis->SetContent(nullptr);
+            surf.Reset();
+        }
+    }
+
+    void DrawGlassCard(float w, float h, float radius = 14.0f)
+    {
+        D2D1_ROUNDED_RECT pill{ D2D1::RectF(1.0f, 1.0f, w - 1.0f, h - 1.0f), radius, radius };
+        m_d2dCtx->FillRoundedRectangle(pill, m_brBg.Get());
+        m_d2dCtx->DrawRoundedRectangle(pill, m_brBorder.Get(), 1.0f);
+        m_d2dCtx->DrawLine(D2D1::Point2F(radius, 1.2f), D2D1::Point2F(w - radius, 1.2f), m_brSpecular.Get(), 0.9f);
+    }
+
     float SampleCpuPercent()
     {
         FILETIME idle{}, kernel{}, user{};
@@ -376,7 +537,8 @@ private:
 
         D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
             D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f * m_dpiScale, 96.0f * m_dpiScale);
         Microsoft::WRL::ComPtr<ID2D1Bitmap1> targetBmp;
         if (FAILED(m_d2dCtx->CreateBitmapFromDxgiSurface(dxgiSurf.Get(), &bp, &targetBmp))) {
             surface->EndDraw();
@@ -384,7 +546,9 @@ private:
         }
         m_d2dCtx->SetTarget(targetBmp.Get());
         m_d2dCtx->BeginDraw();
-        m_d2dCtx->SetTransform(D2D1::Matrix3x2F::Translation(static_cast<float>(outOffset.x), static_cast<float>(outOffset.y)));
+        m_d2dCtx->SetTransform(D2D1::Matrix3x2F::Translation(
+            static_cast<float>(outOffset.x) / m_dpiScale,
+            static_cast<float>(outOffset.y) / m_dpiScale));
         m_d2dCtx->Clear(D2D1::ColorF(0, 0, 0, 0));
         return true;
     }
@@ -401,11 +565,9 @@ private:
         POINT off{};
         if (!BeginSurfaceDraw(m_hudSurface.Get(), off)) return;
 
-        D2D1_ROUNDED_RECT pill{ D2D1::RectF(1.0f, 1.0f, kHudW - 1.0f, kHudH - 1.0f), 12.0f, 12.0f };
-        m_d2dCtx->FillRoundedRectangle(pill, m_brBg.Get());
-        m_d2dCtx->DrawRoundedRectangle(pill, m_brBorder.Get(), 1.0f);
+        DrawGlassCard(static_cast<float>(kHudW), static_cast<float>(kHudH));
 
-        float y = 12.0f;
+        float y = 11.0f;
         if (m_showClock && m_fmtClock && m_fmtSub) {
             SYSTEMTIME st{};
             GetLocalTime(&st);
@@ -417,10 +579,10 @@ private:
             wchar_t dateBuf[64]{};
             GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"ddd, MMM d", dateBuf, ARRAYSIZE(dateBuf), nullptr);
             m_d2dCtx->DrawText(dateBuf, static_cast<UINT32>(wcslen(dateBuf)), m_fmtSub.Get(),
-                D2D1::RectF(16.0f, y + 36.0f, kHudW - 16.0f, y + 56.0f), m_brFgDim.Get());
+                D2D1::RectF(16.0f, y + 36.0f, kHudW - 16.0f, y + 54.0f), m_brFgDim.Get());
             y += 58.0f;
         } else {
-            y = 38.0f;
+            y = 32.0f;
         }
 
         if (m_showStats && m_fmtStats) {
@@ -431,10 +593,113 @@ private:
             wchar_t statBuf[64]{};
             swprintf_s(statBuf, L"CPU %.0f%%   ·   RAM %lu%%", cpu, ms.dwMemoryLoad);
             m_d2dCtx->DrawText(statBuf, static_cast<UINT32>(wcslen(statBuf)), m_fmtStats.Get(),
-                D2D1::RectF(16.0f, y, kHudW - 16.0f, y + 22.0f), m_brAccent.Get());
+                D2D1::RectF(16.0f, y, kHudW - 16.0f, y + 18.0f), m_brAccent.Get());
+
+            // Sleek thin CPU & RAM progress bars
+            float barW = (kHudW - 40.0f) * 0.5f;
+            float by = y + 21.0f;
+            D2D1_ROUNDED_RECT bg1{ D2D1::RectF(16.0f, by, 16.0f + barW, by + 3.0f), 1.5f, 1.5f };
+            D2D1_ROUNDED_RECT bg2{ D2D1::RectF(24.0f + barW, by, 24.0f + barW * 2.0f, by + 3.0f), 1.5f, 1.5f };
+            m_d2dCtx->FillRoundedRectangle(bg1, m_brTrackBg.Get());
+            m_d2dCtx->FillRoundedRectangle(bg2, m_brTrackBg.Get());
+
+            float cFill = std::max(3.0f, barW * std::clamp(cpu / 100.0f, 0.0f, 1.0f));
+            float rFill = std::max(3.0f, barW * std::clamp(ms.dwMemoryLoad / 100.0f, 0.0f, 1.0f));
+            m_d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(16.0f, by, 16.0f + cFill, by + 3.0f), 1.5f, 1.5f), m_brAccent.Get());
+            m_d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(24.0f + barW, by, 24.0f + barW + rFill, by + 3.0f), 1.5f, 1.5f), m_brFgDim.Get());
         }
 
         EndSurfaceDraw(m_hudSurface.Get());
+    }
+
+    void DrawMedia(const NowPlayingInfo& media)
+    {
+        if (media.artGeneration != m_cachedArtGen) {
+            m_cachedArtGen = media.artGeneration;
+            m_artBmp.Reset();
+            if (!media.artBgra.empty() && media.artWidth > 0 && media.artHeight > 0 && m_d2dCtx) {
+                D2D1_BITMAP_PROPERTIES1 abp = D2D1::BitmapProperties1(
+                    D2D1_BITMAP_OPTIONS_NONE,
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+                m_d2dCtx->CreateBitmap(D2D1::SizeU(media.artWidth, media.artHeight),
+                    media.artBgra.data(), media.artWidth * 4, &abp, &m_artBmp);
+            }
+            if (m_brMediaAccent) {
+                uint32_t argb = media.accentArgb;
+                m_brMediaAccent->SetColor(D2D1::ColorF(
+                    ((argb >> 16) & 0xFF) / 255.0f,
+                    ((argb >> 8) & 0xFF) / 255.0f,
+                    (argb & 0xFF) / 255.0f, 0.96f));
+            }
+        }
+
+        POINT off{};
+        if (!BeginSurfaceDraw(m_mediaSurface.Get(), off)) return;
+
+        DrawGlassCard(static_cast<float>(kMediaW), static_cast<float>(kMediaH), 16.0f);
+
+        D2D1_RECT_F artRect{ 12.0f, 12.0f, 62.0f, 62.0f };
+        if (m_artBmp) {
+            m_d2dCtx->DrawBitmap(m_artBmp.Get(), artRect);
+        } else {
+            m_d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(artRect, 8.0f, 8.0f), m_brTrackBg.Get());
+            m_d2dCtx->DrawText(L"\u266B", 1, m_fmtPomo.Get(), D2D1::RectF(24.0f, 20.0f, 56.0f, 54.0f), m_brMediaAccent.Get());
+        }
+
+        m_d2dCtx->DrawText(media.title.c_str(), static_cast<UINT32>(media.title.size()), m_fmtTitle.Get(),
+            D2D1::RectF(74.0f, 12.0f, kMediaW - 14.0f, 32.0f), m_brFg.Get());
+        m_d2dCtx->DrawText(media.artist.c_str(), static_cast<UINT32>(media.artist.size()), m_fmtSub.Get(),
+            D2D1::RectF(74.0f, 32.0f, kMediaW - 14.0f, 50.0f), m_brFgDim.Get());
+
+        float frac = (media.durationSec > 1.0)
+            ? static_cast<float>(std::clamp(media.positionSec / media.durationSec, 0.0, 1.0))
+            : (media.playing ? 0.45f : 0.0f);
+        D2D1_ROUNDED_RECT trackBg{ D2D1::RectF(74.0f, 57.0f, kMediaW - 16.0f, 60.5f), 1.75f, 1.75f };
+        m_d2dCtx->FillRoundedRectangle(trackBg, m_brTrackBg.Get());
+        if (frac > 0.01f) {
+            float fillR = 74.0f + (kMediaW - 90.0f) * frac;
+            m_d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(74.0f, 57.0f, fillR, 60.5f), 1.75f, 1.75f),
+                m_brMediaAccent.Get());
+        }
+
+        EndSurfaceDraw(m_mediaSurface.Get());
+    }
+
+    void DrawPomodoro()
+    {
+        POINT off{};
+        if (!BeginSurfaceDraw(m_pomoSurface.Get(), off)) return;
+
+        DrawGlassCard(static_cast<float>(kPomoW), static_cast<float>(kPomoH), 14.0f);
+
+        int mins = m_pomoRemainingSec / 60;
+        int secs = m_pomoRemainingSec % 60;
+        wchar_t tBuf[32]{};
+        swprintf_s(tBuf, L"%02d:%02d", mins, secs);
+        m_d2dCtx->DrawText(tBuf, static_cast<UINT32>(wcslen(tBuf)), m_fmtPomo.Get(),
+            D2D1::RectF(16.0f, 11.0f, 112.0f, 44.0f), m_brFg.Get());
+
+        const wchar_t* badge = m_pomoPaused ? L"PAUSED" : (m_pomoIsBreak ? L"BREAK" : L"FOCUS");
+        m_d2dCtx->DrawText(badge, static_cast<UINT32>(wcslen(badge)), m_fmtStats.Get(),
+            D2D1::RectF(112.0f, 13.0f, kPomoW - 14.0f, 30.0f), m_brAccent.Get());
+
+        const wchar_t* ambLabel = L"Quiet Mode";
+        if (m_ambientName == L"rain") ambLabel = L"Soft Rain";
+        else if (m_ambientName == L"brown") ambLabel = L"Brown Noise";
+        else if (m_ambientName == L"wind") ambLabel = L"Alpine Wind";
+        m_d2dCtx->DrawText(ambLabel, static_cast<UINT32>(wcslen(ambLabel)), m_fmtSub.Get(),
+            D2D1::RectF(112.0f, 30.0f, kPomoW - 14.0f, 48.0f), m_brFgDim.Get());
+
+        int total = std::max(1, m_pomoIsBreak ? m_pomoBreakSec : m_pomoWorkSec);
+        float frac = 1.0f - static_cast<float>(m_pomoRemainingSec) / static_cast<float>(total);
+        D2D1_ROUNDED_RECT bg{ D2D1::RectF(16.0f, 52.0f, kPomoW - 16.0f, 55.5f), 1.75f, 1.75f };
+        m_d2dCtx->FillRoundedRectangle(bg, m_brTrackBg.Get());
+        if (frac > 0.01f) {
+            float fillR = 16.0f + (kPomoW - 32.0f) * std::clamp(frac, 0.0f, 1.0f);
+            m_d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(16.0f, 52.0f, fillR, 55.5f), 1.75f, 1.75f), m_brAccent.Get());
+        }
+
+        EndSurfaceDraw(m_pomoSurface.Get());
     }
 
     void DrawVisualizer()
@@ -460,26 +725,45 @@ private:
     IDCompositionDevice* m_dcomp = nullptr;
     int m_monW = 1920;
     int m_monH = 1080;
+    float m_dpiScale = 1.0f;
     bool m_widgetEnabled = false;
     bool m_showClock = true;
     bool m_showStats = true;
     bool m_visEnabled = false;
+    bool m_nowPlayingEnabled = false;
+    bool m_pomodoroEnabled = false;
+    bool m_chameleonActive = false;
     float m_visOpacity = 0.75f;
+    COLORREF m_accentRgb = RGB(10, 132, 255);
+    std::wstring m_ambientName = L"none";
+
+    int m_pomoWorkSec = 25 * 60;
+    int m_pomoBreakSec = 5 * 60;
+    int m_pomoRemainingSec = 25 * 60;
+    bool m_pomoIsBreak = false;
+    bool m_pomoPaused = false;
+
     ULONGLONG m_lastHudTick = 0;
+    ULONGLONG m_lastPomoTick = 0;
+    ULONGLONG m_lastMediaTick = 0;
+    uint32_t m_cachedArtGen = 0;
 
     ULONGLONG m_prevIdle = 0, m_prevKernel = 0, m_prevUser = 0;
     bool m_hasPrevCpu = false;
     float m_lastCpu = 0.0f;
 
     WasapiSpectrumCapture m_spectrum;
+    SmtcMonitor m_smtc;
     Microsoft::WRL::ComPtr<ID2D1Factory1> m_d2dFactory;
     Microsoft::WRL::ComPtr<ID2D1Device> m_d2dDevice;
     Microsoft::WRL::ComPtr<ID2D1DeviceContext> m_d2dCtx;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_brBg, m_brBorder, m_brFg, m_brFgDim, m_brAccent, m_brBar;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_artBmp;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_brBg, m_brBorder, m_brSpecular, m_brTrackBg;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_brFg, m_brFgDim, m_brAccent, m_brMediaAccent, m_brBar;
     Microsoft::WRL::ComPtr<IDWriteFactory> m_dwrite;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtClock, m_fmtSub, m_fmtStats;
-    Microsoft::WRL::ComPtr<IDCompositionVisual> m_hudVisual, m_visVisual;
-    Microsoft::WRL::ComPtr<IDCompositionSurface> m_hudSurface, m_visSurface;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtClock, m_fmtSub, m_fmtStats, m_fmtTitle, m_fmtPomo;
+    Microsoft::WRL::ComPtr<IDCompositionVisual> m_hudVisual, m_mediaVisual, m_pomoVisual, m_visVisual;
+    Microsoft::WRL::ComPtr<IDCompositionSurface> m_hudSurface, m_mediaSurface, m_pomoSurface, m_visSurface;
 };
 
 } // namespace Pryslo
