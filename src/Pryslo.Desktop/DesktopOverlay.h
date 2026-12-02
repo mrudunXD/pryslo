@@ -239,6 +239,19 @@ public:
         m_d2dCtx->SetDpi(96.0f * m_dpiScale, 96.0f * m_dpiScale);
 
         m_d2dCtx->CreateSolidColorBrush(D2D1::ColorF(0.06f, 0.07f, 0.10f, 0.68f), &m_brBg);
+        {
+            D2D1_GRADIENT_STOP stops[2] = {
+                { 0.0f, D2D1::ColorF(0.16f, 0.18f, 0.24f, 0.74f) },
+                { 1.0f, D2D1::ColorF(0.05f, 0.06f, 0.09f, 0.80f) }
+            };
+            Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> sc;
+            if (SUCCEEDED(m_d2dCtx->CreateGradientStopCollection(stops, 2, &sc))) {
+                m_d2dCtx->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f), D2D1::Point2F(0.0f, 110.0f)),
+                    sc.Get(), &m_brGlassGrad);
+            }
+        }
+        m_d2dCtx->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.28f), &m_brShadow);
         m_d2dCtx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.16f), &m_brBorder);
         m_d2dCtx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.30f), &m_brSpecular);
         m_d2dCtx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.09f), &m_brTrackBg);
@@ -450,6 +463,7 @@ public:
         m_spectrum.Shutdown();
         m_smtc.Shutdown();
         m_artBmp.Reset();
+        m_artBrush.Reset();
         m_hudSurface.Reset();
         m_mediaSurface.Reset();
         m_pomoSurface.Reset();
@@ -459,6 +473,8 @@ public:
         m_pomoVisual.Reset();
         m_visVisual.Reset();
         m_brBg.Reset();
+        m_brGlassGrad.Reset();
+        m_brShadow.Reset();
         m_brBorder.Reset();
         m_brSpecular.Reset();
         m_brTrackBg.Reset();
@@ -501,10 +517,19 @@ private:
 
     void DrawGlassCard(float w, float h, float radius = 14.0f)
     {
-        D2D1_ROUNDED_RECT pill{ D2D1::RectF(1.0f, 1.0f, w - 1.0f, h - 1.0f), radius, radius };
-        m_d2dCtx->FillRoundedRectangle(pill, m_brBg.Get());
+        if (m_brShadow) {
+            D2D1_ROUNDED_RECT sh{ D2D1::RectF(1.0f, 2.5f, w - 1.0f, h - 0.5f), radius, radius };
+            m_d2dCtx->FillRoundedRectangle(sh, m_brShadow.Get());
+        }
+        D2D1_ROUNDED_RECT pill{ D2D1::RectF(1.0f, 1.0f, w - 1.0f, h - 2.0f), radius, radius };
+        if (m_brGlassGrad) {
+            m_brGlassGrad->SetEndPoint(D2D1::Point2F(0.0f, h));
+            m_d2dCtx->FillRoundedRectangle(pill, m_brGlassGrad.Get());
+        } else {
+            m_d2dCtx->FillRoundedRectangle(pill, m_brBg.Get());
+        }
         m_d2dCtx->DrawRoundedRectangle(pill, m_brBorder.Get(), 1.0f);
-        m_d2dCtx->DrawLine(D2D1::Point2F(radius, 1.2f), D2D1::Point2F(w - radius, 1.2f), m_brSpecular.Get(), 0.9f);
+        m_d2dCtx->DrawLine(D2D1::Point2F(radius, 1.3f), D2D1::Point2F(w - radius, 1.3f), m_brSpecular.Get(), 0.9f);
     }
 
     float SampleCpuPercent()
@@ -617,12 +642,19 @@ private:
         if (media.artGeneration != m_cachedArtGen) {
             m_cachedArtGen = media.artGeneration;
             m_artBmp.Reset();
+            m_artBrush.Reset();
             if (!media.artBgra.empty() && media.artWidth > 0 && media.artHeight > 0 && m_d2dCtx) {
                 D2D1_BITMAP_PROPERTIES1 abp = D2D1::BitmapProperties1(
                     D2D1_BITMAP_OPTIONS_NONE,
                     D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-                m_d2dCtx->CreateBitmap(D2D1::SizeU(media.artWidth, media.artHeight),
-                    media.artBgra.data(), media.artWidth * 4, &abp, &m_artBmp);
+                if (SUCCEEDED(m_d2dCtx->CreateBitmap(D2D1::SizeU(media.artWidth, media.artHeight),
+                    media.artBgra.data(), media.artWidth * 4, &abp, &m_artBmp)))
+                {
+                    m_d2dCtx->CreateBitmapBrush(
+                        m_artBmp.Get(),
+                        D2D1::BitmapBrushProperties(D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR),
+                        &m_artBrush);
+                }
             }
             if (m_brMediaAccent) {
                 uint32_t argb = media.accentArgb;
@@ -639,8 +671,12 @@ private:
         DrawGlassCard(static_cast<float>(kMediaW), static_cast<float>(kMediaH), 16.0f);
 
         D2D1_RECT_F artRect{ 12.0f, 12.0f, 62.0f, 62.0f };
-        if (m_artBmp) {
-            m_d2dCtx->DrawBitmap(m_artBmp.Get(), artRect);
+        if (m_artBrush && m_artBmp) {
+            auto bsz = m_artBmp->GetSize();
+            float sx = 50.0f / std::max(1.0f, bsz.width);
+            float sy = 50.0f / std::max(1.0f, bsz.height);
+            m_artBrush->SetTransform(D2D1::Matrix3x2F::Scale(sx, sy) * D2D1::Matrix3x2F::Translation(artRect.left, artRect.top));
+            m_d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(artRect, 9.0f, 9.0f), m_artBrush.Get());
         } else {
             m_d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(artRect, 8.0f, 8.0f), m_brTrackBg.Get());
             m_d2dCtx->DrawText(L"\u266B", 1, m_fmtPomo.Get(), D2D1::RectF(24.0f, 20.0f, 56.0f, 54.0f), m_brMediaAccent.Get());
@@ -758,7 +794,9 @@ private:
     Microsoft::WRL::ComPtr<ID2D1Device> m_d2dDevice;
     Microsoft::WRL::ComPtr<ID2D1DeviceContext> m_d2dCtx;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_artBmp;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_brBg, m_brBorder, m_brSpecular, m_brTrackBg;
+    Microsoft::WRL::ComPtr<ID2D1BitmapBrush> m_artBrush;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> m_brGlassGrad;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_brBg, m_brShadow, m_brBorder, m_brSpecular, m_brTrackBg;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_brFg, m_brFgDim, m_brAccent, m_brMediaAccent, m_brBar;
     Microsoft::WRL::ComPtr<IDWriteFactory> m_dwrite;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fmtClock, m_fmtSub, m_fmtStats, m_fmtTitle, m_fmtPomo;

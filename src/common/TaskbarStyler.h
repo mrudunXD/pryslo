@@ -27,7 +27,7 @@ public:
         DWORD abgr = 0x00000000;
         if (effStyle == L"clear") {
             state = ACCENT_ENABLE_TRANSPARENTGRADIENT;
-            abgr = 0x01000000;
+            abgr = 0x00000000;
         } else if (effStyle == L"blur") {
             state = ACCENT_ENABLE_BLURBEHIND;
             abgr = 0x70101218;
@@ -102,7 +102,7 @@ private:
 
         AccentPolicy policy{};
         policy.AccentState = static_cast<int>(state);
-        policy.AccentFlags = (state == ACCENT_DISABLED) ? 0 : 2;
+        policy.AccentFlags = (state == ACCENT_DISABLED || state == ACCENT_ENABLE_TRANSPARENTGRADIENT) ? 0 : 2;
         policy.GradientColor = abgr;
 
         WindowCompositionAttribData data{};

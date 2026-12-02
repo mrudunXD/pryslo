@@ -150,6 +150,7 @@ public:
         m_smtc.Shutdown();
 
         m_artBmp.Reset();
+        m_artBrush.Reset();
         m_brWhite.Reset();
         m_brDimWhite.Reset();
         m_brShadow.Reset();
@@ -386,12 +387,19 @@ private:
             if (media.artGeneration != m_cachedArtGen) {
                 m_cachedArtGen = media.artGeneration;
                 m_artBmp.Reset();
+                m_artBrush.Reset();
                 if (!media.artBgra.empty() && media.artWidth > 0 && media.artHeight > 0) {
                     D2D1_BITMAP_PROPERTIES1 abp = D2D1::BitmapProperties1(
                         D2D1_BITMAP_OPTIONS_NONE,
                         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-                    m_d2dCtx->CreateBitmap(D2D1::SizeU(media.artWidth, media.artHeight),
-                        media.artBgra.data(), media.artWidth * 4, &abp, &m_artBmp);
+                    if (SUCCEEDED(m_d2dCtx->CreateBitmap(D2D1::SizeU(media.artWidth, media.artHeight),
+                        media.artBgra.data(), media.artWidth * 4, &abp, &m_artBmp)))
+                    {
+                        m_d2dCtx->CreateBitmapBrush(
+                            m_artBmp.Get(),
+                            D2D1::BitmapBrushProperties(D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR),
+                            &m_artBrush);
+                    }
                 }
                 uint32_t argb = media.accentArgb;
                 if (m_brAccent) {
@@ -406,6 +414,8 @@ private:
             float px = cx - pillW * 0.5f;
             float py = bottomY - pillH - (cfg.lockBatteryCapsule ? 38.0f : 0.0f);
 
+            D2D1_ROUNDED_RECT shPill{ D2D1::RectF(px, py + 2.0f, px + pillW, py + pillH + 2.0f), 16.0f, 16.0f };
+            m_d2dCtx->FillRoundedRectangle(shPill, m_brShadow.Get());
             D2D1_ROUNDED_RECT pill{ D2D1::RectF(px, py, px + pillW, py + pillH), 16.0f, 16.0f };
             m_d2dCtx->FillRoundedRectangle(pill, m_brGlassBg.Get());
             m_d2dCtx->DrawRoundedRectangle(pill, m_brGlassBorder.Get(), 1.0f);
@@ -413,8 +423,12 @@ private:
                 m_brGlassSpecular.Get(), 0.9f);
 
             D2D1_RECT_F artRect{ px + 11.0f, py + 11.0f, px + 57.0f, py + 57.0f };
-            if (m_artBmp) {
-                m_d2dCtx->DrawBitmap(m_artBmp.Get(), artRect);
+            if (m_artBrush && m_artBmp) {
+                auto bsz = m_artBmp->GetSize();
+                float sx = 46.0f / std::max(1.0f, bsz.width);
+                float sy = 46.0f / std::max(1.0f, bsz.height);
+                m_artBrush->SetTransform(D2D1::Matrix3x2F::Scale(sx, sy) * D2D1::Matrix3x2F::Translation(artRect.left, artRect.top));
+                m_d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(artRect, 9.0f, 9.0f), m_artBrush.Get());
             } else {
                 m_d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(artRect, 8.0f, 8.0f), m_brFlipCard.Get());
                 m_d2dCtx->DrawText(L"\u266B", 1, m_fmtTitle.Get(), D2D1::RectF(artRect.left + 15.0f, artRect.top, artRect.right, artRect.bottom), m_brAccent.Get());
@@ -504,6 +518,7 @@ private:
     Microsoft::WRL::ComPtr<ID2D1Device> m_d2dDevice;
     Microsoft::WRL::ComPtr<ID2D1DeviceContext> m_d2dCtx;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_artBmp;
+    Microsoft::WRL::ComPtr<ID2D1BitmapBrush> m_artBrush;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_brWhite, m_brDimWhite, m_brShadow;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_brGlassBg, m_brGlassBorder, m_brGlassSpecular, m_brAccent, m_brFlipCard;
     Microsoft::WRL::ComPtr<IDWriteFactory> m_dwrite;

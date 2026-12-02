@@ -968,7 +968,7 @@ private:
             rows.push_back({ L"\uE950", L"Widget CPU & RAM stats", L"Show processor & memory % inside HUD", cat, L"widget cpu ram stats", false, !ex.widgetEnabled,
                 [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.widgetShowStats, [this, &ex](bool on) { ex.widgetShowStats = on; QueueSave(true); }); }
             });
-            rows.push_back({ L"\uE75C", L"Taskbar appearance", L"24H2-safe transparent, blur, or acrylic taskbar", cat, L"taskbar transparent clear blur acrylic", false, false,
+            rows.push_back({ L"\uE75C", L"Taskbar appearance", L"24H2-safe transparent, blur, or acrylic taskbar", cat, L"taskbar transparent clear blur acrylic", true, false,
                 [this, &ex](D2D1_RECT_F rr) {
                     int cur = 0;
                     if (ex.taskbarStyle == L"clear") cur = 1;
@@ -980,25 +980,25 @@ private:
                         ex.taskbarStyle = kModes[std::clamp(v, 0, 4)];
                         QueueSave(true);
                     });
-                }
+                }, nullptr, 0.0f, 300.0f
             });
             rows.push_back({ L"\uE740", L"Dynamic taskbar on maximize", L"Auto-blur clear taskbar when a window maximizes", cat, L"taskbar dynamic maximize opaque", false, ex.taskbarStyle != L"clear",
-                [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.taskbarDynamicOpaque, [this, &ex](bool on) { ex.taskbarDynamicOpaque = on; QueueSave(true); }); }
+                [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.taskbarDynamicOpaque, [this, &ex](bool on) { ex.taskbarDynamicOpaque = on; QueueSave(true); }); }, nullptr, 0.0f, 64.0f
             });
-            rows.push_back({ L"\uE8A9", L"Clean-Desk icon auto-hide", L"Fade desktop icons after mouse inactivity", cat, L"clean desk hide icons zen", false, false,
+            rows.push_back({ L"\uE8A9", L"Clean-Desk icon auto-hide", L"Fade desktop icons after mouse inactivity", cat, L"clean desk hide icons zen", true, false,
                 [this, &ex](D2D1_RECT_F rr) {
                     DrawSeg(rr.right, rr.top + 5.0f, {{L"Off",0},{L"10s",10},{L"30s",30},{L"60s",60}}, ex.cleanDeskIdleSec, [this, &ex](int v) {
                         ex.cleanDeskIdleSec = v; QueueSave(true);
                     });
-                }
+                }, nullptr, 0.0f, 220.0f
             });
             rows.push_back({ L"\uE8D6", L"Now Playing media card", L"Frosted Spotify / YT Music card with album art", cat, L"spotify music now playing smtc media", false, false,
-                [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.nowPlayingWidget, [this, &ex](bool on) { ex.nowPlayingWidget = on; QueueSave(true); }); }
+                [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.nowPlayingWidget, [this, &ex](bool on) { ex.nowPlayingWidget = on; QueueSave(true); }); }, nullptr, 0.0f, 64.0f
             });
             rows.push_back({ L"\uE916", L"Pomodoro focus timer", L"Minimal 25m focus / 5m break desktop pill", cat, L"pomodoro focus timer productivity", false, false,
-                [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.pomodoroEnabled, [this, &ex](bool on) { ex.pomodoroEnabled = on; QueueSave(true); }); }
+                [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.pomodoroEnabled, [this, &ex](bool on) { ex.pomodoroEnabled = on; QueueSave(true); }); }, nullptr, 0.0f, 64.0f
             });
-            rows.push_back({ L"\uE7F6", L"Ambient soundscape", L"Zero-disk procedural rain, brown noise, or wind", cat, L"ambient sound rain brown noise wind focus", false, false,
+            rows.push_back({ L"\uE7F6", L"Ambient soundscape", L"Zero-disk procedural rain, brown noise, or wind", cat, L"ambient sound rain brown noise wind focus", true, false,
                 [this, &ex](D2D1_RECT_F rr) {
                     int cur = 0;
                     if (ex.ambientSound == L"rain") cur = 1;
@@ -1017,14 +1017,14 @@ private:
                         ex.ambientVolume = n; QueueSave(false);
                     });
                 }) : nullptr,
-                ex.ambientSound != L"none" ? 30.0f : 0.0f
+                ex.ambientSound != L"none" ? 30.0f : 0.0f, 220.0f
             });
             rows.push_back({ L"\uE790", L"Chameleon accent sync", L"Tint widgets & taskbar from active wallpaper colors", cat, L"chameleon accent color material you", false, false,
-                [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.chameleonAccent, [this, &ex](bool on) { ex.chameleonAccent = on; QueueSave(true); }); }
+                [this, &ex](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, ex.chameleonAccent, [this, &ex](bool on) { ex.chameleonAccent = on; QueueSave(true); }); }, nullptr, 0.0f, 64.0f
             });
         } else {
             auto& lx = m_state.config.lockExtra;
-            rows.push_back({ L"\uE823", L"Lock Screen clock style", L"Replace default clock with curated typography", cat, L"lock clock style minimal editorial dot flip hud", false, false,
+            rows.push_back({ L"\uE823", L"Lock Screen clock style", L"Replace default clock with curated typography", cat, L"lock clock style minimal editorial dot flip hud", true, false,
                 [this, &lx](D2D1_RECT_F rr) {
                     int cur = 0;
                     if (lx.clockStyle == L"minimal") cur = 1;
@@ -1037,28 +1037,28 @@ private:
                         lx.clockStyle = kStyles[std::clamp(v, 0, 5)];
                         QueueSave(true);
                     });
-                }
+                }, nullptr, 0.0f, 340.0f
             });
-            rows.push_back({ L"\uE8B0", L"Lock clock position", L"Vertical alignment on Lock Screen", cat, L"clock position top center bottom", false, lx.clockStyle == L"default",
+            rows.push_back({ L"\uE8B0", L"Lock clock position", L"Vertical alignment on Lock Screen", cat, L"clock position top center bottom", true, lx.clockStyle == L"default",
                 [this, &lx](D2D1_RECT_F rr) {
                     int cur = (lx.clockPosition == L"center") ? 1 : (lx.clockPosition == L"bottom" ? 2 : 0);
                     DrawSeg(rr.right, rr.top + 5.0f, {{L"Top",0},{L"Center",1},{L"Bottom",2}}, cur, [this, &lx](int v) {
                         lx.clockPosition = (v == 1) ? L"center" : (v == 2 ? L"bottom" : L"top");
                         QueueSave(true);
                     });
-                }
+                }, nullptr, 0.0f, 180.0f
             });
-            rows.push_back({ L"\uE916", L"24-hour clock & seconds", L"Display 24-hour format on custom clock", cat, L"24h clock format time", false, lx.clockStyle == L"default",
-                [this, &lx](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, lx.clock24h, [this, &lx](bool on) { lx.clock24h = on; QueueSave(true); }); }
+            rows.push_back({ L"\uE916", L"24-hour clock format", L"Display 24-hour time on custom clock", cat, L"24h clock format time", false, lx.clockStyle == L"default",
+                [this, &lx](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, lx.clock24h, [this, &lx](bool on) { lx.clock24h = on; QueueSave(true); }); }, nullptr, 0.0f, 64.0f
             });
             rows.push_back({ L"\uE74D", L"Debloat Lock Screen", L"Hide Windows MSN weather, tips & promo cards", cat, L"debloat hide msn weather tips ads", false, false,
-                [this, &lx](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, lx.debloatLockScreen, [this, &lx](bool on) { lx.debloatLockScreen = on; QueueSave(true); }); }
+                [this, &lx](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, lx.debloatLockScreen, [this, &lx](bool on) { lx.debloatLockScreen = on; QueueSave(true); }); }, nullptr, 0.0f, 64.0f
             });
             rows.push_back({ L"\uE8D6", L"Lock Screen Now Playing", L"Show frosted music card with album art on lock", cat, L"lock now playing music spotify", false, false,
-                [this, &lx](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, lx.lockNowPlaying, [this, &lx](bool on) { lx.lockNowPlaying = on; QueueSave(true); }); }
+                [this, &lx](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, lx.lockNowPlaying, [this, &lx](bool on) { lx.lockNowPlaying = on; QueueSave(true); }); }, nullptr, 0.0f, 64.0f
             });
             rows.push_back({ L"\uE83F", L"Lock Screen battery capsule", L"Show charging & battery % pill on lock", cat, L"lock battery charging capsule", false, false,
-                [this, &lx](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, lx.lockBatteryCapsule, [this, &lx](bool on) { lx.lockBatteryCapsule = on; QueueSave(true); }); }
+                [this, &lx](D2D1_RECT_F rr) { DrawSwitch(rr.right - 42.0f, rr.top + 8.0f, lx.lockBatteryCapsule, [this, &lx](bool on) { lx.lockBatteryCapsule = on; QueueSave(true); }); }, nullptr, 0.0f, 64.0f
             });
         }
         return rows;
@@ -1480,17 +1480,17 @@ private:
                     QueueSave(true);
                 });
             } else {
-                DrawButton({ cx + 14.0f, btnY, cx + 78.0f, btnY + 26.0f }, L"Video...", true, false, [this, tgt]() {
+                DrawButton({ cx + 12.0f, btnY, cx + 68.0f, btnY + 26.0f }, L"Video...", true, false, [this, tgt]() {
                     std::wstring p = StudioState::ShowOpenDialog(m_hwnd, false);
                     if (!p.empty()) TriggerApplyTarget(tgt, p);
                 });
-                DrawButton({ cx + 82.0f, btnY, cx + 144.0f, btnY + 26.0f }, L"Folder...", false, false, [this, tgt]() {
+                DrawButton({ cx + 72.0f, btnY, cx + 126.0f, btnY + 26.0f }, L"Folder...", false, false, [this, tgt]() {
                     std::wstring p = StudioState::ShowOpenDialog(m_hwnd, true);
                     if (!p.empty()) TriggerApplyTarget(tgt, p);
                 });
                 bool hasSrc = isLock ? !m_state.lockPreviewPath.empty() : !m_state.desktopPreviewPath.empty();
                 if (hasSrc) {
-                    DrawButton({ cx + 148.0f, btnY, cx + 194.0f, btnY + 26.0f }, L"Clear", false, true, [this, isLock]() {
+                    DrawButton({ cx + 130.0f, btnY, cx + 172.0f, btnY + 26.0f }, L"Clear", false, true, [this, isLock]() {
                         auto& sf = isLock ? m_state.config.lock : m_state.config.desktop;
                         sf.enabled = false; sf.videoPath.clear(); sf.folderPath.clear();
                         if (!isLock) m_state.config.desktopExtra.syncWithLock = false;
@@ -1500,7 +1500,7 @@ private:
                     });
                 }
             }
-            D2D1_RECT_F lnk{ cx + cw - 88.0f, btnY, cx + cw - 12.0f, btnY + 26.0f };
+            D2D1_RECT_F lnk{ cx + cw - 82.0f, btnY, cx + cw - 10.0f, btnY + 26.0f };
             AddHit(lnk, [this, idx]() {
                 CommitPendingTextFocus();
                 m_tab = TabId::Customize; m_customTarget = idx; m_scrollY = 0.0f;
@@ -1545,7 +1545,7 @@ private:
                     });
                 } });
         }
-        quick.push_back({ L"\uE7B8", L"Setup Packs (.pryslo)", L"Export or import complete Lock + Desktop + Widget themes safely", L"", L"", false, false,
+        quick.push_back({ L"\uE7B8", L"Setup Packs (.pryslo)", L"Export or import complete Lock + Desktop + Widget themes safely", L"", L"", true, false,
             [this](D2D1_RECT_F rr) {
                 DrawButton({ rr.right - 168.0f, rr.top + 5.0f, rr.right - 86.0f, rr.top + 31.0f }, L"Export...", false, false, [this]() {
                     std::wstring p = StudioState::ShowPackDialog(m_hwnd, true);
@@ -1601,7 +1601,7 @@ private:
 
         auto rows = BuildCustomizeRows(isDesk);
         std::vector<RowSpec> vis(rows.begin(), rows.begin() + 4);
-        std::vector<RowSpec> perf(rows.begin() + 4, isDesk ? rows.begin() + 12 : rows.end());
+        std::vector<RowSpec> perf(rows.begin() + 4, isDesk ? rows.begin() + 12 : rows.begin() + 8);
         DrawTxt(L"Visuals & Audio", m_fSec.Get(), { x + 4.0f, y, x + w, y + 24.0f }, C(0xFFFFFF, 0.9f));
         y += 28.0f + DrawRowsGrid(x, y + 28.0f, w, vis) + 10.0f;
         DrawTxt(L"Performance & Playback", m_fSec.Get(), { x + 4.0f, y, x + w, y + 24.0f }, C(0xFFFFFF, 0.9f));
@@ -1610,6 +1610,10 @@ private:
             std::vector<RowSpec> fx(rows.begin() + 12, rows.end());
             DrawTxt(L"Desktop Effects & Widgets", m_fSec.Get(), { x + 4.0f, y, x + w, y + 24.0f }, C(0xFFFFFF, 0.9f));
             y += 28.0f + DrawRowsGrid(x, y + 28.0f, w, fx);
+        } else if (!isDesk && rows.size() > 8) {
+            std::vector<RowSpec> ls(rows.begin() + 8, rows.end());
+            DrawTxt(L"Lock Screen Studio", m_fSec.Get(), { x + 4.0f, y, x + w, y + 24.0f }, C(0xFFFFFF, 0.9f));
+            y += 28.0f + DrawRowsGrid(x, y + 28.0f, w, ls);
         }
         return y;
     }
